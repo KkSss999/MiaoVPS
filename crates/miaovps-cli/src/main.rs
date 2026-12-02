@@ -1694,10 +1694,9 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     loop {
         tokio::select! {
             _ = watchdog.tick() => {
-                let wrong_index = tunnel.stats().wrong_index.load(std::sync::atomic::Ordering::Relaxed);
-                if let Some(reason) = recovery::session_exit(wrong_index, retrying,
-                    tunnel.stats().snapshot().1 > 0, retry_confirmed, tunnel.uptime()) {
-                    tracing::warn!(wrong_index, retrying, retry_confirmed, "[恢复] 达到重连条件，完整断开本轮连接");
+                if let Some(reason) = recovery::session_exit(retrying,
+                    tunnel.stats().snapshot().1 > 0, tunnel.uptime()) {
+                    tracing::warn!(retrying, retry_confirmed, "[恢复] 达到重连条件，完整断开本轮连接");
                     exit = reason;
                     break;
                 }

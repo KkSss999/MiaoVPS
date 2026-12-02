@@ -1,7 +1,6 @@
 //! Recovery policy shared by the real connection supervisor and deterministic tests.
 use std::time::Duration;
 
-pub const RECONNECT_WRONG_INDEX: u64 = 2;
 pub const RETRY_STABLE_FOR: Duration = Duration::from_secs(30);
 pub const RETRY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(45);
 pub const OUTAGE_TICKS_BEFORE_RESTART: u32 = 9;
@@ -48,24 +47,16 @@ impl RecoveryPolicy {
     }
 }
 
+/// 重建的 Tunn 必然会先看到对端旧会话的残留包，它们以 `WrongIndex`/
+/// `InvalidAeadTag` 出现，不代表失步 —— 因此重连只由链路新鲜度
+/// （`OUTAGE_TICKS_BEFORE_RESTART`）和下面这条重试期限决定。
 pub fn session_exit(
-    wrong_index: u64,
     retrying: bool,
     transport_received: bool,
-    stable: bool,
     uptime: Duration,
 ) -> Option<SessionExit> {
-    if retrying && !transport_received && uptime >= RETRY_CONFIRM_TIMEOUT {
-        Some(SessionExit::RetryFailed)
-    } else if wrong_index >= RECONNECT_WRONG_INDEX {
-        Some(if retrying && !stable {
-            SessionExit::RetryFailed
-        } else {
-            SessionExit::Restart
-        })
-    } else {
-        None
-    }
+    (retrying && !transport_received && uptime >= RETRY_CONFIRM_TIMEOUT)
+        .then_some(SessionExit::RetryFailed)
 }
 
 pub fn next_port(port: u16) -> anyhow::Result<u16> {
@@ -88,15 +79,10 @@ pub fn with_port(args: &[String], port: u16) -> Vec<String> {
 mod tests {
     use super::*;
     #[test]
-    fn two_wrong_indices_request_a_full_restart() {
-        assert_eq!(
-            session_exit(1, false, true, true, Duration::from_secs(700)),
-            None
-        );
-        assert_eq!(
-            session_exit(2, false, true, true, Duration::from_secs(700)),
-            Some(SessionExit::Restart)
-        );
+    fn protocol_rejections_never_request_a_restart() {
+        // 旧会话残留包在重建后总会出现，不能当成失步。
+        assert_eq!(session_exit(false, true, Duration::from_secs(700)), None);
+        assert_eq!(session_exit(false, false, Duration::from_secs(700)), None);
     }
     #[test]
     fn only_two_failed_retries_migrate_and_a_working_session_resets_failures() {
@@ -115,18 +101,12 @@ mod tests {
     }
     #[test]
     fn handshake_without_transport_does_not_pass_retry_deadline() {
+        assert_eq!(session_exit(true, false, Duration::from_secs(44)), None);
         assert_eq!(
-            session_exit(0, true, false, false, Duration::from_secs(44)),
-            None
-        );
-        assert_eq!(
-            session_exit(0, true, false, false, Duration::from_secs(45)),
+            session_exit(true, false, Duration::from_secs(45)),
             Some(SessionExit::RetryFailed)
         );
-        assert_eq!(
-            session_exit(0, true, true, true, Duration::from_secs(45)),
-            None
-        );
+        assert_eq!(session_exit(true, true, Duration::from_secs(45)), None);
     }
     #[test]
     fn port_increment_preserves_connect_flags_and_never_wraps() {
@@ -144,17 +124,6 @@ mod tests {
         assert!(next_port(65535).is_err());
         let minimal = vec!["miaovps".into(), "connect".into()];
         assert_eq!(&with_port(&minimal, 169)[2..], &["--port", "169"]);
-    }
-    #[test]
-    fn immediate_relapse_is_a_failed_retry_even_if_some_data_arrived() {
-        assert_eq!(
-            session_exit(2, true, true, false, Duration::from_secs(10)),
-            Some(SessionExit::RetryFailed)
-        );
-        assert_eq!(
-            session_exit(2, true, true, true, Duration::from_secs(120)),
-            Some(SessionExit::Restart)
-        );
     }
     #[test]
     fn cold_timeout_enters_recovery_and_escalates_after_two_failures() {

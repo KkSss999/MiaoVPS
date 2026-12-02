@@ -115,8 +115,10 @@ rejections are no longer assumed to be harmless rekey loss.
 ## Automatic reconnection and port escalation
 
 A connection is fully torn down and rebuilt after about 45 seconds of continuous
-**unavailable** link state (on top of the initial freshness window), or when its
-raw `WrongIndex` count reaches **2**. Each cold-start validation that exhausts
+**unavailable** link state (on top of the initial freshness window). Protocol
+rejections alone never trigger a rebuild: a rebuilt tunnel always sees leftovers
+of the peer's previous session first, and those surface as `WrongIndex` or
+`InvalidAeadTag` for a moment. Each cold-start validation that exhausts
 all authenticated handshake attempts also counts toward recovery. Local UDP
 errors, invalid config and route errors do not authorize a remote port change.
 The old TUN, routes and DNS are cleaned up before the next attempt.
@@ -124,8 +126,7 @@ The old TUN, routes and DNS are cleaned up before the next attempt.
 A retry must receive actual tunnel traffic within 45 seconds; handshake responses
 alone are insufficient. An ICMP probe to the VPN gateway generates traffic even
 when idle. After at least 30 seconds with traffic and a healthy session the retry
-is considered established. A `WrongIndex` relapse before that point counts as a
-failed retry. A later incident starts a new retry sequence.
+is considered established. A later incident starts a new retry sequence.
 
 After **two consecutive failures**, recovery verifies the SSH host key, live VPN
 public key and peer registration and tries the next UDP port on **the same

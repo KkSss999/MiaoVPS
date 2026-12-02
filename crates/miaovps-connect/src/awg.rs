@@ -3,6 +3,15 @@ use awgtun::amnezia::{Amnezia2Config, HeaderConfig, HeaderRange, JunkConfig, Pad
 use awgtun::noise::{Packet, Tunn, TunnResult};
 
 use crate::ConnectError;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// 每个 `Tunn` 独占一个 256 宽的本地索引块（awgtun 内部按 `index << 8` 落位）。
+///
+/// 对端按索引找会话：索引相同、密钥不同就是解不开。两个 `Tunn` 都从 1 开始时
+/// （验证器 + 真实隧道 + 每次完整重连），旧会话的残留包会落进新会话的号段，
+/// 实测表现为握手成功、rx 恒为 0、满屏 `InvalidAeadTag`/`WrongIndex`。
+/// 计数器用完 1677 万块后回绕，届时可能重新撞号。
+static NEXT_INDEX_BLOCK: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Copy, Default)]
 pub struct Framing {
@@ -47,12 +56,13 @@ impl Framing {
         config.headers = self.headers;
         config.paddings = self.padding;
         config.junk = self.junk;
+        let block = NEXT_INDEX_BLOCK.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff;
         Tunn::new_with_amnezia(
             private.into(),
             public.into(),
             None,
             keepalive,
-            0,
+            block,
             None,
             config,
         )
@@ -89,4 +99,28 @@ pub(crate) fn outgoing(tunn: &mut Tunn, result: TunnResult<'_>) -> Vec<Vec<u8>> 
         packets.push(packet.to_vec());
     }
     packets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sender_index(framing: Framing, buf: &mut [u8]) -> u32 {
+        let mut tunn = framing.tunnel([7u8; 32], [9u8; 32], None);
+        match tunn.format_handshake_initiation(buf, true) {
+            TunnResult::WriteToNetwork(p) => u32::from_le_bytes(p[4..8].try_into().unwrap()),
+            other => panic!("未生成握手发起包: {other:?}"),
+        }
+    }
+
+    /// 两个 Tunn 必须落在不同的 256 宽索引块（同块内会和对端旧会话撞号）。
+    #[test]
+    fn tunnels_use_disjoint_index_blocks() {
+        let framing = Framing::default();
+        let mut buf = [0u8; 2048];
+        let first = sender_index(framing, &mut buf);
+        let second = sender_index(framing, &mut buf);
+        assert!(first > 0, "index 0 不参与分配");
+        assert_ne!(first >> 8, second >> 8, "{first} 与 {second} 同一块");
+    }
 }
