@@ -39,6 +39,14 @@ impl Framing {
             ));
         }
         let [h1, h2, h3, h4] = headers.map(HeaderRange::single);
+        // 实测 CGNAT 链路上，握手前连发 3 个以上垃圾包后整条流的出向会被吞掉：
+        // 握手仍成功、数据全丢。导入来的配置不能安静地踩这个坑。
+        if junk[0] > 2 {
+            tracing::warn!(
+                jc = junk[0],
+                "握手前垃圾包数超过 2 —— 已知会触发部分链路吞掉整条流"
+            );
+        }
         Ok(Self {
             headers: HeaderConfig::new(h1, h2, h3, h4).map_err(invalid)?,
             padding: PaddingConfig::new(padding[0], padding[1], 0, 0).map_err(invalid)?,

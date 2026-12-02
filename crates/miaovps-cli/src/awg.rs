@@ -526,7 +526,9 @@ fn client_config(reply: &str, private_key: String, ip: Ipv4Addr, port: u16) -> R
         .parse()?;
     ensure!(address.is_private(), "试用地址须为私网 IP");
     // Never copy arbitrary remote text (in particular quick hooks) into a client config.
-    let mut framing = String::from("Jc = 4\nJmin = 48\nJmax = 128\n");
+    // 垃圾包必须少：实测这条链路（CGNAT）上握手前连发 3 个以上垃圾包后，
+    // 该流的出向会被整段吞掉（握手仍通、数据全丢），只留 2 个仍有混淆效果。
+    let mut framing = String::from("Jc = 2\nJmin = 48\nJmax = 128\n");
     for name in ["H1", "H2", "H3", "H4", "S1", "S2"] {
         let value: u32 = lines
             .next()
@@ -669,7 +671,7 @@ mod tests {
             |r: &str| client_config(r, keys.private_key.clone(), Ipv4Addr::LOCALHOST, 52181);
         let config = export(&reply).unwrap();
         let (iface, peer) = config.split_once("[Peer]").unwrap();
-        assert!(iface.contains("Jc = 4\n") && iface.contains("H1 = 120\n"));
+        assert!(iface.contains("Jc = 2\n") && iface.contains("H1 = 120\n"));
         assert!(iface.contains("Address = 172.29.67.2/32\n"));
         assert!(peer.contains("Endpoint = 127.0.0.1:52181"));
         let (profile, _) = parse(&config).ok().unwrap();
