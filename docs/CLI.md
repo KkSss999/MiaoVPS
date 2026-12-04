@@ -30,6 +30,12 @@ polkit authentication agent in the session.
 
 ## Typical workflow
 
+Release archives include `install.command`. Open it on macOS or run
+`sh ./install.command` from the extracted directory on macOS or Linux. It
+installs the binaries under `~/.miaovps/bin` and configures zsh or bash PATH;
+open a new terminal to use `miaovps`. When sudo uses a restricted PATH, invoke
+root commands with `sudo "$HOME/.miaovps/bin/miaovps" ...`.
+
 ```bash
 # 1. Register a VPS. Use either --key or --password authentication.
 miaovps add-server "my-vps" 203.0.113.10 22 ubuntu --key ~/.ssh/id_ed25519
@@ -46,7 +52,7 @@ miaovps wss deploy <server-id> <device-id>
 miaovps connect <server-id> --device <device-id> --full
 
 # 5. Stop the tunnel and restore MiaoVPS-owned route and DNS changes.
-sudo miaovps disconnect
+sudo "$(command -v miaovps)" disconnect
 ```
 
 `<server-id>` and `<device-id>` accept a full UUID or a unique prefix. Full
@@ -59,7 +65,7 @@ by MiaoVPS.
 
 Select a registered device with `miaovps connect <server-id> --device <device-id>`;
 the CLI prepares `profile.json` using its local key. Later connections can use
-`sudo miaovps connect --full`. Omit `--full` for the private VPN subnet only.
+`sudo "$(command -v miaovps)" connect --full`. Omit `--full` for the private VPN subnet only.
 Use `miaovps profile init` to create a profile manually and `miaovps validate` to
 check its authenticated handshake without changing routes.
 
@@ -71,7 +77,7 @@ For a separate macOS or Linux client, register its WireGuard peer with
 `miaovps export-config <device-id>` on the management machine. The JSON package
 is written to `~/Downloads` with mode `0600`. Transfer it securely, then run
 `miaovps import <json-path>`, `miaovps validate`, and
-`sudo miaovps connect --full` on the client. The package contains WireGuard and
+`sudo "$(command -v miaovps)" connect --full` on the client. The package contains WireGuard and
 TLS private keys and a relay token, but no SSH credentials. Import changes the
 selected profile and refuses to run while a tunnel is active. An identical
 package can be imported again; a different package for the same device is not
@@ -80,9 +86,9 @@ overwritten automatically.
 ## Continuous diagnostics
 
 ```bash
-sudo miaovps connect --full --dev
+sudo "$(command -v miaovps)" connect --full --dev
 # Native WireGuard, with explicit device selection and background mode:
-sudo miaovps connect <server-id> --device <device-id> --full --daemon --dev
+sudo "$(command -v miaovps)" connect <server-id> --device <device-id> --full --daemon --dev
 ```
 
 `--dev` appends application and protocol engine debug events to

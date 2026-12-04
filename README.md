@@ -44,6 +44,15 @@ TLS 1.3 WebSocket on TCP 443. Client private keys are retained on the client.
 
 ## Quick start
 
+Download and extract the archive for your platform from [Releases](https://github.com/KkSss999/MiaoVPS/releases).
+On macOS, open `install.command`; on macOS or Linux, it can also be run with
+`sh ./install.command` inside the extracted directory. It installs the binaries
+in `~/.miaovps/bin`, preserves existing configuration, and adds that directory
+to the PATH for zsh or bash. Open a new terminal after installation.
+
+For commands requiring root, use `sudo "$HOME/.miaovps/bin/miaovps" ...`:
+some `sudo` configurations do not search the user's PATH.
+
 ```bash
 # Install the CLI; obtain the Linux relay from a release or build it as documented.
 cargo install --path crates/miaovps-cli
@@ -60,10 +69,10 @@ miaovps wss deploy <server-id> <device-id>
 # Split tunnel: route only the private VPN network.
 miaovps connect <server-id> --device <device-id>
 # Full tunnel: route IPv4 through the VPS and block public IPv6 bypass.
-sudo miaovps connect --full
+sudo "$(command -v miaovps)" connect --full
 
 # Restore MiaoVPS-owned routes and DNS state.
-sudo miaovps disconnect
+sudo "$(command -v miaovps)" disconnect
 ```
 
 Before `inspect` or `deploy`, independently verify the VPS SSH host key and add
@@ -90,7 +99,7 @@ other macOS or Linux device, install the matching MiaoVPS CLI there, and run:
 ```bash
 miaovps import ~/Downloads/<exported-file>.json
 miaovps validate
-sudo miaovps connect --full
+sudo "$(command -v miaovps)" connect --full
 ```
 
 The JSON contains the device's WireGuard and TLS private keys and a relay token;

@@ -28,6 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      - run: sh scripts/test-install.sh
 
   version:
     needs: check
@@ -132,6 +133,8 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/miaovps" "target/$TARGET/release/miaovps-wss" LICENSE "dist/$name/"
           cp relay/miaovps-wss "dist/$name/miaovps-wss-linux-x86_64"
+          cp scripts/install.sh "dist/$name/install.command"
+          chmod 755 "dist/$name/install.command"
           chmod 755 "dist/$name/miaovps-wss-linux-x86_64"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
 

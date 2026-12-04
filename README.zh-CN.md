@@ -32,8 +32,12 @@ SSH 只承担服务器管理，VPN 流量默认通过 TCP 443 上的 WSS 承载 
 
 ## 快速开始
 
+从 [Releases](https://github.com/KkSss999/MiaoVPS/releases) 下载对应平台的压缩包并解压。macOS 可双击 `install.command`；macOS 和 Linux 也可在解压目录运行 `sh ./install.command`。脚本将程序安装到 `~/.miaovps/bin`，保留已有配置，并为 zsh 或 bash 添加 PATH。完成后重新打开终端。
+
+需要 root 的命令可使用 `sudo "$HOME/.miaovps/bin/miaovps" ...`，因为部分系统的 sudo 不使用用户的 PATH。
+
 ```bash
-cargo install --locked --path crates/miaovps-cli
+# 从源码安装的另一种方式：cargo install --locked --path crates/miaovps-cli
 
 miaovps add-server "我的 VPS" 203.0.113.10 22 ubuntu --key ~/.ssh/id_ed25519
 miaovps inspect <server-id>
@@ -44,10 +48,10 @@ miaovps wss deploy <server-id> <device-id>
 
 # 仅 VPN 网段 / IPv4 全局
 miaovps connect <server-id> --device <device-id>
-sudo miaovps connect --full
+sudo "$(command -v miaovps)" connect --full
 
 # 断开并恢复 MiaoVPS 创建的路由与 DNS 状态
-sudo miaovps disconnect
+sudo "$(command -v miaovps)" disconnect
 ```
 
 首次检测或部署前，先通过可信渠道核对 VPS 的 SSH 指纹，再将对应密钥加入
@@ -73,7 +77,7 @@ JSON 文件写入 `~/Downloads`。安全传送到另一台 macOS 或 Linux 设�
 ```bash
 miaovps import ~/Downloads/<导出的文件>.json
 miaovps validate
-sudo miaovps connect --full
+sudo "$(command -v miaovps)" connect --full
 ```
 
 文件包含该设备的 WireGuard 和 TLS 私钥及中继令牌，不包含 SSH 凭据。请保护并及时删除传输副本。每台设备应使用独立 peer。
