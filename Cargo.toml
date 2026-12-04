@@ -12,10 +12,11 @@ members = [
     "crates/miaovps-app",
     "crates/miaovps-cli",
     "crates/miaovps-control",
+    "crates/miaovps-wss",
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 authors = ["MiaoVPS"]
@@ -31,7 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = "0.8"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-awgtun = { package = "mirage-awgtun", version = "=0.12.0" }
+boringtun = "=0.7.1"
 base64 = "0.22"
 zeroize = { version = "1", features = ["derive"] }
 

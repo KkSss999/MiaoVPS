@@ -9,10 +9,15 @@ const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const BACKUPS: usize = 3;
 pub const DEV_LOG: &str = "tunnel-dev.log";
 
+fn safe_log_target(target: &str) -> bool {
+    !["russh", "tungstenite", "tokio_tungstenite"]
+        .iter()
+        .any(|name| target.starts_with(name))
+}
+
 pub fn init(dev_dir: Option<&Path>) -> anyhow::Result<()> {
     // SSH library debug/trace output can include protocol messages or key material.
-    let safe_console =
-        tracing_subscriber::filter::filter_fn(|meta| !meta.target().starts_with("russh"));
+    let safe_console = tracing_subscriber::filter::filter_fn(|meta| safe_log_target(meta.target()));
     let console = tracing_subscriber::fmt::layer()
         .with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -28,7 +33,7 @@ pub fn init(dev_dir: Option<&Path>) -> anyhow::Result<()> {
                 .with_thread_names(true)
                 .with_writer(writer)
                 .with_filter(tracing_subscriber::EnvFilter::new(
-                    "miaovps=debug,awgtun=debug",
+                    "miaovps=debug,boringtun=debug",
                 )))
         })
         .transpose()?;
@@ -197,6 +202,13 @@ mod tests {
     }
 
     #[test]
+    fn console_filters_websocket_authentication_logs() {
+        assert!(!safe_log_target("tungstenite::handshake::client"));
+        assert!(!safe_log_target("russh::client"));
+        assert!(safe_log_target("miaovps::wss"));
+    }
+
+    #[test]
     fn file_captures_app_and_protocol_debug_with_console_disabled() {
         let dir = std::env::temp_dir().join(format!("miaovps-filter-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -211,12 +223,12 @@ mod tests {
             .with_ansi(false)
             .with_writer(writer)
             .with_filter(tracing_subscriber::EnvFilter::new(
-                "miaovps=debug,awgtun=debug",
+                "miaovps=debug,boringtun=debug",
             ));
         let subscriber = tracing_subscriber::registry().with(console).with(file);
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(target: "miaovps_connect", "app diagnostic");
-            tracing::debug!(target: "awgtun::noise", "protocol diagnostic");
+            tracing::debug!(target: "boringtun::noise", "protocol diagnostic");
             tracing::debug!(target: "unrelated", "unrelated event");
         });
         let contents = std::fs::read_to_string(path).unwrap();

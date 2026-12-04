@@ -16,7 +16,7 @@
 //! （数据目录路径）必须逐层转义。这里不接受任何前端传入的自由文本 ——
 //! 只有 mode 枚举和已知路径，转义后仍做一次白名单校验。
 
-use crate::tunnel::{TunnelMode, TunnelProtocol, TunnelState, TunnelStatus};
+use crate::tunnel::{TunnelMode, TunnelState, TunnelStatus};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::{info, warn};
@@ -82,14 +82,6 @@ impl TunnelCtl {
     ///
     /// 已在运行时直接返回错误，不重复拉起 —— 两个隧道进程会互相踩路由表。
     pub fn connect(&self, mode: TunnelMode) -> Result<TunnelState, TunnelCtlError> {
-        self.connect_with_protocol(mode, TunnelProtocol::default())
-    }
-
-    pub fn connect_with_protocol(
-        &self,
-        mode: TunnelMode,
-        protocol: TunnelProtocol,
-    ) -> Result<TunnelState, TunnelCtlError> {
         let current = self.status();
         if current.status == TunnelStatus::External {
             return Err(TunnelCtlError::ExternalTunnel);
@@ -99,13 +91,13 @@ impl TunnelCtl {
         }
 
         // profile 缺失时提前失败 —— 否则要等授权框点完才报错
-        if !self.data_dir.join(protocol.profile_file()).is_file() {
+        if !self.data_dir.join("profile.json").is_file() {
             return Err(TunnelCtlError::ProfileMissing);
         }
 
         TunnelState::clear_stop_request(&self.data_dir);
 
-        let connect_shell = self.connect_shell(mode, protocol);
+        let connect_shell = self.build_shell_command("connect", mode.as_flag());
         // 崩溃残留的清理和重连合并在同一次授权里，
         // 否则一次点击会连续弹两次密码框。
         let shell = if current.status == TunnelStatus::Stale {
@@ -192,14 +184,6 @@ impl TunnelCtl {
         }
         if subcommand == "connect" {
             cmd.push_str(" --daemon");
-        }
-        cmd
-    }
-
-    fn connect_shell(&self, mode: TunnelMode, protocol: TunnelProtocol) -> String {
-        let mut cmd = self.build_shell_command("connect", mode.as_flag());
-        if matches!(protocol, TunnelProtocol::WireGuard) {
-            cmd.push_str(" --wg");
         }
         cmd
     }
@@ -334,19 +318,17 @@ mod tests {
     }
 
     #[test]
-    fn desktop_preflights_awg_by_default_and_requires_explicit_wg() {
+    fn desktop_preflights_wireguard_profile() {
         let dir = std::env::temp_dir().join(format!("miaovps-ctl-protocol-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("profile.json"), "{}").unwrap();
         let ctl = TunnelCtl::with_binary(dir.clone(), PathBuf::from("/bin/false"));
         assert!(matches!(
             ctl.connect(TunnelMode::Full),
             Err(TunnelCtlError::ProfileMissing)
         ));
-        let awg = ctl.connect_shell(TunnelMode::Full, TunnelProtocol::default());
-        let wg = ctl.connect_shell(TunnelMode::Full, TunnelProtocol::WireGuard);
-        assert!(awg.ends_with("connect --full --daemon"));
-        assert!(wg.ends_with("connect --full --daemon --wg"));
+        assert!(ctl
+            .build_shell_command("connect", TunnelMode::Full.as_flag())
+            .ends_with("connect --full --daemon"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

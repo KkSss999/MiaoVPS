@@ -18,7 +18,7 @@ disclosure.
 
 ## Operator responsibility
 
-MiaoVPS modifies remote AmneziaWG or WireGuard configuration and may modify
+MiaoVPS modifies remote WireGuard configuration and may modify
 local routes and DNS settings. It refuses unknown or changed SSH host keys, so
 verify the VPS fingerprint through a trusted channel before the first connection.
 Changes to a server listen port interrupt every peer on that interface until they
@@ -26,7 +26,6 @@ use the new port. Test on non-critical infrastructure first, keep provider-conso
 access to the VPS, and review the deployment and rollback guidance before use.
 
 Never commit VPS credentials, VPN private keys, exported `.conf` files,
-private `.conf.pending` files, real infrastructure addresses, or local MiaoVPS
-data directories. Deliver newly enrolled AWG profiles only to their intended
-device over a trusted channel. Once imported, remove any transfer copies you
-no longer need.
+real infrastructure addresses, or local MiaoVPS
+data directories. Deliver exported device configurations only to their intended
+device over a trusted channel. Remove transfer copies you no longer need.

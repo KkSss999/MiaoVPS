@@ -21,12 +21,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use awgtun::noise::errors::WireGuardError;
-use awgtun::noise::{Tunn, TunnResult};
+use boringtun::noise::errors::WireGuardError;
+use boringtun::noise::{Tunn, TunnResult};
 #[cfg(test)]
-use awgtun::x25519::{PublicKey, StaticSecret};
+use boringtun::x25519::{PublicKey, StaticSecret};
 
-use crate::awg::{outgoing, Framing};
+use crate::wireguard::{outgoing, packet_type, tunnel};
 
 use crate::error::ConnectError;
 use crate::tun::{TunInterface, TunReader, TunWriter};
@@ -84,6 +84,7 @@ const SEND_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
 pub struct Endpoint {
     socket: RwLock<Arc<UdpSocket>>,
     server_addr: SocketAddr,
+    fixed: bool,
     /// 重绑定次数，用于诊断
     rebinds: AtomicU64,
     /// 上次重绑定时刻，用于限流 —— 防止在网络震荡期打转
@@ -96,6 +97,28 @@ impl Endpoint {
         Ok(Self {
             socket: RwLock::new(Arc::new(socket)),
             server_addr,
+            fixed: false,
+            rebinds: AtomicU64::new(0),
+            last_rebind: Mutex::new(None),
+        })
+    }
+
+    fn fixed(socket: UdpSocket) -> Result<Self, ConnectError> {
+        let local = socket.local_addr().map_err(ConnectError::Io)?;
+        let server_addr = socket.peer_addr().map_err(ConnectError::Io)?;
+        if !local.ip().is_loopback() || !server_addr.ip().is_loopback() {
+            return Err(ConnectError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "桥接 socket 必须连接本地回环",
+            )));
+        }
+        socket
+            .set_read_timeout(Some(UDP_READ_TIMEOUT))
+            .map_err(ConnectError::Io)?;
+        Ok(Self {
+            socket: RwLock::new(Arc::new(socket)),
+            server_addr,
+            fixed: true,
             rebinds: AtomicU64::new(0),
             last_rebind: Mutex::new(None),
         })
@@ -127,6 +150,9 @@ impl Endpoint {
     /// 限流是必需的：网络切换瞬间地址可能反复变化，
     /// 不限流会在震荡期打转（实测一秒 700 次）。
     pub fn rebind(&self) -> Result<(), ConnectError> {
+        if self.fixed {
+            return Ok(());
+        }
         let mut last = match self.last_rebind.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -301,27 +327,43 @@ impl NativeTunnel {
         server_addr: SocketAddr,
         keepalive_secs: u16,
     ) -> Result<Self, ConnectError> {
-        Self::start_with_framing(
+        Self::start_with_endpoint(
             tun,
             private_key,
             server_public_key,
-            server_addr,
             keepalive_secs,
-            Framing::default(),
+            Endpoint::new(server_addr)?,
         )
     }
 
-    pub fn start_with_framing(
+    /// 使用已连接的本地桥接 socket；该 socket 不能在网络变化时重新绑定。
+    pub fn start_with_socket(
         tun: TunInterface,
         private_key: [u8; 32],
         server_public_key: [u8; 32],
-        server_addr: SocketAddr,
+        socket: UdpSocket,
         keepalive_secs: u16,
-        framing: Framing,
     ) -> Result<Self, ConnectError> {
-        let tunn = framing.tunnel(private_key, server_public_key, Some(keepalive_secs));
+        let endpoint = Endpoint::fixed(socket)?;
+        Self::start_with_endpoint(
+            tun,
+            private_key,
+            server_public_key,
+            keepalive_secs,
+            endpoint,
+        )
+    }
 
-        let udp = Arc::new(Endpoint::new(server_addr)?);
+    fn start_with_endpoint(
+        tun: TunInterface,
+        private_key: [u8; 32],
+        server_public_key: [u8; 32],
+        keepalive_secs: u16,
+        endpoint: Endpoint,
+    ) -> Result<Self, ConnectError> {
+        let tunn = tunnel(private_key, server_public_key, Some(keepalive_secs));
+        let server_addr = endpoint.server_addr;
+        let udp = Arc::new(endpoint);
 
         let running = Arc::new(AtomicBool::new(true));
         let stats = Arc::new(TunnelStats::default());
@@ -340,7 +382,6 @@ impl NativeTunnel {
                 udp.clone(),
                 running.clone(),
                 stats.clone(),
-                framing,
             )?,
             spawn_inbound(
                 tun_tx,
@@ -349,7 +390,6 @@ impl NativeTunnel {
                 running.clone(),
                 stats.clone(),
                 started_at,
-                framing,
             )?,
             spawn_timer(
                 tunn,
@@ -492,7 +532,7 @@ fn send_handshake(tunn: &Arc<Mutex<Tunn>>, udp: &Arc<Endpoint>) {
         if let TunnResult::Err(e) = &result {
             tracing::error!("[隧道] 握手初始化失败: {e:?}");
         }
-        outgoing(&mut t, result)
+        outgoing(result)
     };
     for p in packets {
         match udp.send(&p) {
@@ -509,7 +549,6 @@ fn spawn_outbound(
     udp: Arc<Endpoint>,
     running: Arc<AtomicBool>,
     stats: Arc<TunnelStats>,
-    framing: Framing,
 ) -> Result<JoinHandle<()>, ConnectError> {
     thread::Builder::new()
         .name("miaovps-tx".into())
@@ -556,7 +595,7 @@ fn spawn_outbound(
                     if let TunnResult::Err(e) = &result {
                         tracing::warn!("[隧道] 加密错误: {e:?}");
                     }
-                    outgoing(&mut t, result)
+                    outgoing(result)
                 };
 
                 let count = outbound.len();
@@ -564,10 +603,9 @@ fn spawn_outbound(
                     match udp.send(&p) {
                         Ok(_) => {
                             if i + 1 == count {
-                                stats.tx_bytes.fetch_add(
-                                    network_plaintext_len(framing, &p),
-                                    Ordering::Relaxed,
-                                );
+                                stats
+                                    .tx_bytes
+                                    .fetch_add(network_plaintext_len(&p), Ordering::Relaxed);
                             }
                             dropped_since_log = 0;
                         }
@@ -607,7 +645,6 @@ fn spawn_inbound(
     running: Arc<AtomicBool>,
     stats: Arc<TunnelStats>,
     started_at: Instant,
-    framing: Framing,
 ) -> Result<JoinHandle<()>, ConnectError> {
     thread::Builder::new()
         .name("miaovps-rx".into())
@@ -652,20 +689,14 @@ fn spawn_inbound(
                         Err(_) => break,
                     };
                     let result = t.decapsulate(None, &udp_buf[..n], &mut decrypted[..]);
-                    record_link_progress(
-                        framing,
-                        &stats,
-                        started_at.elapsed(),
-                        &udp_buf[..n],
-                        &result,
-                    );
+                    record_link_progress(&stats, started_at.elapsed(), &udp_buf[..n], &result);
                     match result {
                         TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) => {
                             to_tun = Some(p.to_vec());
                         }
                         TunnResult::Done => {}
                         TunnResult::WriteToNetwork(_) => {
-                            to_net = outgoing(&mut t, result);
+                            to_net = outgoing(result);
                             drain_queued_packets(&mut t, &mut to_net);
                         }
                         TunnResult::Err(e) => {
@@ -690,7 +721,7 @@ fn spawn_inbound(
                         Ok(_) => {
                             stats
                                 .tx_bytes
-                                .fetch_add(network_plaintext_len(framing, p), Ordering::Relaxed);
+                                .fetch_add(network_plaintext_len(p), Ordering::Relaxed);
                         }
                         Err(e) => {
                             stats.tx_dropped.fetch_add(1, Ordering::Relaxed);
@@ -714,8 +745,8 @@ fn spawn_inbound(
 
 /// WireGuard transport data has a 16-byte header and a 16-byte authentication tag.
 /// Handshake packets carry no tunnel plaintext.
-fn network_plaintext_len(framing: Framing, packet: &[u8]) -> u64 {
-    if framing.packet_type(packet) == 4 {
+fn network_plaintext_len(packet: &[u8]) -> u64 {
+    if packet_type(packet) == 4 {
         packet.len().saturating_sub(32) as u64
     } else {
         0
@@ -730,7 +761,7 @@ fn drain_queued_packets(tunn: &mut Tunn, packets: &mut Vec<Vec<u8>>) {
         match tunn.decapsulate(None, &[], &mut buf) {
             TunnResult::WriteToNetwork(p) => {
                 let result = TunnResult::WriteToNetwork(p);
-                packets.extend(outgoing(tunn, result));
+                packets.extend(outgoing(result));
             }
             TunnResult::Err(e) => {
                 tracing::warn!("[隧道] 积压队列处理失败: {e:?}");
@@ -747,19 +778,18 @@ fn drain_queued_packets(tunn: &mut Tunn, packets: &mut Vec<Vec<u8>>) {
 /// Only completed protocol progress proves both directions. A verified request
 /// proves the peer can reach us, but not that it received/accepted our response.
 fn record_link_progress(
-    framing: Framing,
     stats: &TunnelStats,
     elapsed: Duration,
     packet: &[u8],
     result: &TunnResult<'_>,
 ) {
-    let kind = framing.packet_type(packet);
+    let kind = packet_type(packet);
     let confirmed = match (kind, result) {
         (
             4,
             TunnResult::Done | TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..),
         ) => true,
-        (2, TunnResult::WriteToNetwork(reply)) => framing.packet_type(reply) == 4,
+        (2, TunnResult::WriteToNetwork(reply)) => packet_type(reply) == 4,
         _ => false,
     };
     if confirmed {
@@ -767,7 +797,7 @@ fn record_link_progress(
             .last_authenticated_ms
             .store((elapsed.as_millis() as u64).max(1), Ordering::Relaxed);
     } else if kind == 1
-        && matches!(result, TunnResult::WriteToNetwork(reply) if framing.packet_type(reply) == 2)
+        && matches!(result, TunnResult::WriteToNetwork(reply) if packet_type(reply) == 2)
     {
         let n = stats
             .peer_handshake_requests
@@ -901,7 +931,7 @@ fn spawn_timer(
 
                     let result = t.update_timers(&mut buf);
                     match result {
-                        TunnResult::WriteToNetwork(_) => TimerOutcome::Send(outgoing(&mut t, result)),
+                        TunnResult::WriteToNetwork(_) => TimerOutcome::Send(outgoing(result)),
                         TunnResult::Err(WireGuardError::ConnectionExpired) => TimerOutcome::Expired,
                         TunnResult::Err(e) => TimerOutcome::OtherError(format!("{e:?}")),
                         _ => TimerOutcome::Idle,
@@ -1018,7 +1048,7 @@ fn probe_link(tunn: &Arc<Mutex<Tunn>>, udp: &Arc<Endpoint>) {
         if let TunnResult::Err(e) = &result {
             tracing::debug!("[隧道] 链路探测失败: {e:?}");
         }
-        outgoing(&mut t, result)
+        outgoing(result)
     };
     for p in packets {
         tracing::debug!("[隧道] 双向确认静默，发起链路探测");
@@ -1075,7 +1105,7 @@ fn revive_handshake(tunn: &Arc<Mutex<Tunn>>, udp: &Arc<Endpoint>) -> bool {
             tracing::debug!("[隧道] 复活握手未生成: {result:?}");
             return false;
         }
-        outgoing(&mut t, result)
+        outgoing(result)
     };
     for packet in packets {
         if let Err(e) = udp.send(&packet) {
@@ -1189,6 +1219,17 @@ mod tests {
         assert_ne!(before.port(), after.port(), "重绑定应得到新源端口");
     }
 
+    #[test]
+    fn fixed_bridge_endpoint_keeps_its_source_port() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect("127.0.0.1:51820").unwrap();
+        let before = socket.local_addr().unwrap();
+        let endpoint = Endpoint::fixed(socket).unwrap();
+        endpoint.rebind().unwrap();
+        assert_eq!(endpoint.current().local_addr().unwrap(), before);
+        assert_eq!(endpoint.rebinds(), 0);
+    }
+
     /// 限流是防日志风暴/CPU 打转的关键 —— 曾实测一秒 700 次重绑定
     #[test]
     fn rebind_is_rate_limited() {
@@ -1277,12 +1318,11 @@ mod tests {
     }
 
     #[test]
-    fn awg_recovery_resends_framed_handshake_and_restores_authenticated_progress() {
-        let framing = Framing::amnezia([101, 202, 303, 404], [24, 40], [2, 48, 80]).unwrap();
+    fn recovery_resends_handshake_and_restores_authenticated_progress() {
         let a = StaticSecret::from([1u8; 32]);
         let b = StaticSecret::from([2u8; 32]);
-        let client = framing.tunnel(a.to_bytes(), PublicKey::from(&b).to_bytes(), None);
-        let mut server = framing.tunnel(b.to_bytes(), PublicKey::from(&a).to_bytes(), None);
+        let client = tunnel(a.to_bytes(), PublicKey::from(&b).to_bytes(), None);
+        let mut server = tunnel(b.to_bytes(), PublicKey::from(&a).to_bytes(), None);
         let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
         listener
             .set_read_timeout(Some(Duration::from_secs(1)))
@@ -1291,18 +1331,15 @@ mod tests {
         let client = Arc::new(Mutex::new(client));
         assert!(revive_handshake(&client, &udp));
         let mut buf = [0u8; PKT_BUF];
-        for _ in 0..2 {
-            assert!((48..=80).contains(&listener.recv(&mut buf).unwrap()));
-        }
         let n = listener.recv(&mut buf).unwrap();
-        assert_eq!(n, 148 + 24);
-        assert_eq!(framing.packet_type(&buf[..n]), 1);
+        assert_eq!(n, 148);
+        assert_eq!(packet_type(&buf[..n]), 1);
         let mut out = [0u8; PKT_BUF];
         let response = network_packet(server.decapsulate(None, &buf[..n], &mut out));
         let stats = TunnelStats::default();
         let mut client = client.lock().unwrap();
         let result = client.decapsulate(None, &response, &mut out);
-        record_link_progress(framing, &stats, Duration::from_secs(10), &response, &result);
+        record_link_progress(&stats, Duration::from_secs(10), &response, &result);
         assert_eq!(stats.last_authenticated_ms.load(Ordering::Relaxed), 10_000);
         let confirm = network_packet(result);
         assert!(matches!(
@@ -1311,7 +1348,7 @@ mod tests {
         ));
         let data = network_packet(server.encapsulate(&ipv4_packet(), &mut out));
         let result = client.decapsulate(None, &data, &mut out);
-        record_link_progress(framing, &stats, Duration::from_secs(11), &data, &result);
+        record_link_progress(&stats, Duration::from_secs(11), &data, &result);
         assert!(matches!(result, TunnResult::WriteToTunnelV4(..)));
         assert_eq!(stats.last_authenticated_ms.load(Ordering::Relaxed), 11_000);
     }
@@ -1376,13 +1413,7 @@ mod tests {
         let mut buf = [0u8; PKT_BUF];
         let data = network_packet(server.encapsulate(&ipv4_packet(), &mut buf));
         let result = client.decapsulate(None, &data, &mut buf);
-        record_link_progress(
-            Framing::default(),
-            &stats,
-            Duration::from_secs(1),
-            &data,
-            &result,
-        );
+        record_link_progress(&stats, Duration::from_secs(1), &data, &result);
         assert_eq!(stats.last_authenticated_ms.load(Ordering::Relaxed), 1000);
 
         let mut schedule = LinkProbeSchedule::default();
@@ -1393,7 +1424,7 @@ mod tests {
             let result = client.decapsulate(None, &request, &mut buf);
             assert!(matches!(result, TunnResult::WriteToNetwork(_)));
             // Intentionally discard the response, matching the stalled confirmation path.
-            record_link_progress(Framing::default(), &stats, elapsed, &request, &result);
+            record_link_progress(&stats, elapsed, &request, &result);
             let confirmed = stats.last_authenticated_ms.load(Ordering::Relaxed);
             assert_eq!(confirmed, 1000, "peer requests must not refresh health");
             if schedule.due(elapsed, confirmed, false) {
@@ -1412,13 +1443,7 @@ mod tests {
             rejected,
             TunnResult::Err(WireGuardError::WrongIndex)
         ));
-        record_link_progress(
-            Framing::default(),
-            &stats,
-            Duration::from_secs(44),
-            &old,
-            &rejected,
-        );
+        record_link_progress(&stats, Duration::from_secs(44), &old, &rejected);
         assert!(!link_is_fresh(
             client.stats().0.is_some(),
             Duration::from_secs(46),
@@ -1442,13 +1467,7 @@ mod tests {
         let response = network_packet(server.decapsulate(None, &request, &mut buf));
         let mut client = tunn.lock().unwrap();
         let result = client.decapsulate(None, &response, &mut buf);
-        record_link_progress(
-            Framing::default(),
-            &stats,
-            Duration::from_secs(62),
-            &response,
-            &result,
-        );
+        record_link_progress(&stats, Duration::from_secs(62), &response, &result);
         let confirmation = network_packet(result);
         assert!(matches!(
             server.decapsulate(None, &confirmation, &mut buf),
@@ -1462,13 +1481,7 @@ mod tests {
         let data = network_packet(server.encapsulate(&ipv4_packet(), &mut buf));
         let result = client.decapsulate(None, &data, &mut buf);
         assert!(matches!(result, TunnResult::WriteToTunnelV4(..)));
-        record_link_progress(
-            Framing::default(),
-            &stats,
-            Duration::from_secs(63),
-            &data,
-            &result,
-        );
+        record_link_progress(&stats, Duration::from_secs(63), &data, &result);
         assert_eq!(stats.last_authenticated_ms.load(Ordering::Relaxed), 63_000);
     }
 
@@ -1478,21 +1491,18 @@ mod tests {
         let mut transport_header = [0; 32];
         transport_header[0] = 4;
         record_link_progress(
-            Framing::default(),
             &stats,
             Duration::from_secs(30),
             &[3, 0, 0, 0],
             &TunnResult::Done,
         );
         record_link_progress(
-            Framing::default(),
             &stats,
             Duration::from_secs(30),
             &transport_header,
             &TunnResult::Err(WireGuardError::WrongIndex),
         );
         record_link_progress(
-            Framing::default(),
             &stats,
             Duration::from_secs(30),
             &[],
@@ -1501,7 +1511,6 @@ mod tests {
         assert_eq!(stats.last_authenticated_ms.load(Ordering::Relaxed), 0);
         // An authenticated empty transport packet (keepalive) is sufficient even when idle.
         record_link_progress(
-            Framing::default(),
             &stats,
             Duration::from_secs(31),
             &transport_header,

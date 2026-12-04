@@ -12,4 +12,5 @@ sqlx.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
+libc = "0.2"
 miaovps-core = { path = "../miaovps-core" }

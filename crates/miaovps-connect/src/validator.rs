@@ -12,10 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::{
-    awg::Framing,
-    tunnel::{HandshakeError, WireGuardHandshaker},
-};
+use crate::tunnel::{HandshakeError, WireGuardHandshaker};
 
 /// 验证结果
 #[derive(Debug, Clone)]
@@ -33,8 +30,6 @@ pub struct ConnectionValidator {
     server_addr: SocketAddr,
     client_private_key: [u8; 32],
     server_public_key: [u8; 32],
-    framing: Framing,
-    protocol: &'static str,
 }
 
 impl ConnectionValidator {
@@ -47,15 +42,7 @@ impl ConnectionValidator {
             server_addr,
             client_private_key,
             server_public_key,
-            framing: Framing::default(),
-            protocol: "WireGuard",
         }
-    }
-
-    pub fn with_amnezia(mut self, framing: Framing) -> Self {
-        self.framing = framing;
-        self.protocol = "AmneziaWG";
-        self
     }
 
     /// 执行全部验证步骤，返回结果列表
@@ -70,7 +57,7 @@ impl ConnectionValidator {
             results.push(self.check_wireguard_handshake().await);
         } else {
             results.push(ValidationResult {
-                step: format!("{} 握手", self.protocol),
+                step: "WireGuard 握手".to_string(),
                 success: false,
                 detail: "跳过 — UDP 不可达".into(),
                 duration_ms: 0,
@@ -147,7 +134,7 @@ impl ConnectionValidator {
     /// WireGuard 握手测试
     async fn check_wireguard_handshake(&self) -> ValidationResult {
         let start = std::time::Instant::now();
-        let step = format!("{} 握手", self.protocol);
+        let step = "WireGuard 握手".to_string();
 
         debug!("[验证] {} — 发起握手...", step);
 
@@ -156,8 +143,7 @@ impl ConnectionValidator {
             self.client_private_key,
             self.server_public_key,
             self.server_addr,
-        )
-        .with_framing(self.framing);
+        );
 
         const MAX_RETRIES: u32 = 3;
         let mut last_error = String::new();
@@ -193,7 +179,7 @@ impl ConnectionValidator {
         }
 
         ValidationResult {
-            step: step.into(),
+            step,
             success: false,
             detail: format!(
                 "{MAX_RETRIES} 次尝试均失败: {last_error}。检查服务器是否监听 UDP {} 以及云防火墙是否放行；确认使用匹配的协议和配置。",

@@ -11,39 +11,33 @@ miaovps CLI / compatible clients
         ├─ Control plane: SSH
         │  inspection, deployment, peer registration, status
         │
-        └─ Data plane: AmneziaWG (default) or WireGuard UDP
+        └─ Data plane: WireGuard → WSS/TLS 1.3 → TCP 443
                          │
                          ▼
-        VPS: miao-awg or wg0 + forwarding + NAT
+        VPS: WSS relay → localhost UDP → wg0 + forwarding + NAT
 ```
 
 The control and data planes are independent. SSH is used for administration;
-VPN traffic is never tunneled through SSH. The VPS receives only peer public keys.
+VPN traffic is never tunneled through SSH. The VPS stores the WG peer public keys,
+WSS device certificates and its own TLS private key.
 When an administrator enrolls another device, its private key is generated on
 the administrator's machine and delivered to that device in its private profile.
 SSH host keys are checked against `~/.ssh/known_hosts`; an unknown or changed key aborts the
 connection before credentials are sent.
 
-Protocols use separate server listeners and local profiles:
-
-| Protocol | Server interface | Local profile | Peer model |
-| --- | --- | --- | --- |
-| AmneziaWG (default) | `miao-awg` | `miao-awg-trial.conf` | Multiple peers; one imported profile per local user |
-| WireGuard (`--wg`) | `wg0` | `profile.json` | Multiple registered devices |
-
-`deploy` installs the default AWG listener; `deploy --wg` installs native
-WireGuard. Neither path silently replaces the other.
+The server uses `wg0`; the local connection profile is `profile.json`.
 
 ## Crate boundaries
 
 | Crate | Responsibility |
 | --- | --- |
 | `miaovps-core` | Domain models for servers, devices, and tunnels |
-| `miaovps-wireguard-config` | Key and WireGuard/AWG configuration parsing and generation |
+| `miaovps-wireguard-config` | Key and WireGuard configuration parsing and generation |
 | `miaovps-ssh` | SSH authentication and remote command execution |
 | `miaovps-provisioner` | Environment detection, installation, configuration, startup, and rollback |
 | `miaovps-storage` | Local SQLite state and operating-system credential storage |
 | `miaovps-connect` | TUN, routes, DNS, handshake validation, framing, and reconnect logic |
+| `miaovps-wss` | Device TLS identities, pinned server certificate and WSS relay |
 | `miaovps-app` | Application-service boundary reusable by the CLI and other clients |
 | `miaovps-cli` | User-facing command-line entry point |
 | `miaovps-tunnel-api` | Platform-neutral tunnel contracts |
@@ -51,11 +45,11 @@ WireGuard. Neither path silently replaces the other.
 
 ## Connection safety boundary
 
-Administrative SSH verifies the host key. Tunnel setup (including profile-only
-clients with no SSH account) validates UDP reachability and an authenticated
-handshake for the selected protocol, then creates the tunnel and applies routes. A critical validation failure does not switch
-global routes. Port changes bind the candidate listener first and commit only
-after the client completes a handshake; otherwise the old port is restored.
+Administrative SSH verifies the host key. Tunnel setup validates pinned TLS,
+device mTLS, relay authorization and an authenticated WireGuard handshake before
+creating the tunnel and applying routes. A critical validation failure does not
+switch global routes. The relay forwards opaque WG packets and does not bind a
+TLS certificate cryptographically to an individual WG peer key.
 
 Full tunnel mode uses `0.0.0.0/1` and `128.0.0.0/1` while preserving a direct
 route to the VPS, preventing the WireGuard transport from routing into its own

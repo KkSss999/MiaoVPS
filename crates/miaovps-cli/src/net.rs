@@ -79,6 +79,11 @@ pub fn default_gateway() -> Result<String> {
     imp::default_gateway()
 }
 
+/// 当前默认路由使用的出口网卡。
+pub fn default_interface() -> Result<String> {
+    imp::default_interface()
+}
+
 /// 公网 IPv6 前缀拦截的安装结果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6Block {
@@ -117,6 +122,15 @@ pub(crate) fn parse_bsd_gateway(stdout: &str) -> Option<String> {
         .filter(|g| !g.is_empty())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_bsd_interface(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("interface:"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// 从 `ip route show default` 的输出里取 `via`
 ///
 /// 输出形如 `default via 192.168.1.1 dev wlan0 proto dhcp metric 600`；
@@ -138,6 +152,20 @@ pub(crate) fn parse_default_via(stdout: &str) -> Option<String> {
             None
         })
         .filter(|g| !g.is_empty())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_default_interface(stdout: &str) -> Option<String> {
+    let mut words = stdout
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("default"))?
+        .split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "dev" {
+            return words.next().map(str::to_string);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -192,6 +220,18 @@ mod imp {
         let stdout = String::from_utf8_lossy(&output.stdout);
         super::parse_bsd_gateway(&stdout)
             .ok_or_else(|| anyhow::anyhow!("无法获取默认网关 — 当前可能没有可用网络连接"))
+    }
+
+    pub fn default_interface() -> Result<String> {
+        let output = Command::new("route")
+            .args(["-n", "get", "default"])
+            .output()
+            .context("无法读取默认路由")?;
+        if !output.status.success() {
+            anyhow::bail!("无法读取默认路由出口网卡");
+        }
+        super::parse_bsd_interface(&String::from_utf8_lossy(&output.stdout))
+            .ok_or_else(|| anyhow::anyhow!("默认路由没有关联网卡"))
     }
 
     pub fn add_ipv6_block(prefix: &str) -> Result<Ipv6Block> {
@@ -311,6 +351,18 @@ mod imp {
             .ok_or_else(|| anyhow::anyhow!("无法获取默认网关 — 当前可能没有可用网络连接"))
     }
 
+    pub fn default_interface() -> Result<String> {
+        let output = Command::new("ip")
+            .args(["route", "show", "default"])
+            .output()
+            .context("无法读取默认路由")?;
+        if !output.status.success() {
+            anyhow::bail!("无法读取默认路由出口网卡");
+        }
+        super::parse_default_interface(&String::from_utf8_lossy(&output.stdout))
+            .ok_or_else(|| anyhow::anyhow!("默认路由没有关联网卡"))
+    }
+
     pub fn add_ipv6_block(prefix: &str) -> Result<Ipv6Block> {
         // prohibit 返回 ICMP admin prohibited，与 macOS 的 -reject 语义一致：
         // 应用立即失败而不是静默挂起。
@@ -378,6 +430,8 @@ mod tests {
     fn parses_bsd_default_gateway() {
         let out = "   route to: default\n    gateway: 192.168.1.1\n  interface: en0\n";
         assert_eq!(parse_bsd_gateway(out).as_deref(), Some("192.168.1.1"));
+        assert_eq!(parse_bsd_interface(out).as_deref(), Some("en0"));
+        assert_eq!(parse_bsd_interface("interface: \n"), None);
         assert_eq!(parse_bsd_gateway("no gateway here"), None);
         assert_eq!(parse_bsd_gateway("    gateway:    \n"), None);
     }
@@ -386,6 +440,12 @@ mod tests {
     fn parses_linux_default_via() {
         let out = "default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n";
         assert_eq!(parse_default_via(out).as_deref(), Some("192.168.1.1"));
+        assert_eq!(parse_default_interface(out).as_deref(), Some("wlan0"));
+        assert_eq!(
+            parse_default_interface("default dev ppp0 scope link\n").as_deref(),
+            Some("ppp0")
+        );
+        assert_eq!(parse_default_interface("default via 192.0.2.1\n"), None);
 
         // 多条默认路由取第一条；没有 via 的（PPP/直连）返回 None
         let multi = "default via 10.0.0.1 dev eth0 metric 100\ndefault dev ppp0 metric 700\n";

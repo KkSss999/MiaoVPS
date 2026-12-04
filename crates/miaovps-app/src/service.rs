@@ -232,7 +232,7 @@ impl AppService {
         if server.status == ServerStatus::Deploying && status.contains("interface: wg0") {
             if let Ok(_lock) = self.deployment_lock() {
                 if let Some(mut node) = self.db.get_wg_node(&server_id).await? {
-                    let (key, port) = provisioner.listener(true).await?;
+                    let (key, port) = provisioner.listener().await?;
                     if key == node.server_public_key {
                         node.listen_port = port;
                         self.db.upsert_wg_node(&node).await?;
@@ -289,9 +289,9 @@ impl AppService {
             vpn_address.clone(),
         );
 
-        // 存储私钥到 Keychain
-        let key_ref = WgKeyStore::store(&device.id, &keypair.private_key)
-            .map_err(|e| ServiceError::other(format!("Keychain 存储失败: {e}")))?;
+        // 设备密钥必须跨进程保留。
+        let key_ref = WgKeyStore::store(&device.id, &keypair.private_key, &self.cred_dir)
+            .map_err(|e| ServiceError::other(format!("设备私钥保存失败: {e}")))?;
         device.private_key_ref = Some(key_ref);
 
         self.db.insert_device(&device).await?;
@@ -340,8 +340,8 @@ impl AppService {
             .ok_or(ServiceError::WgNodeNotFound)?;
 
         let private_key = match &device.private_key_ref {
-            Some(key_ref) => WgKeyStore::load(key_ref)
-                .map_err(|e| ServiceError::other(format!("私钥读取失败: {e}")))?,
+            Some(key_ref) => WgKeyStore::load(key_ref, &self.cred_dir)
+                .map_err(|e| ServiceError::other(format!("设备私钥读取失败: {e}")))?,
             None => return Err(ServiceError::other("设备私钥未找到")),
         };
 

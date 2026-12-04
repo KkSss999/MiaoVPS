@@ -2,12 +2,8 @@
 # Two-phase port change: runtime only until the client authenticates on the new port.
 set -euo pipefail
 umask 077
-mode=$1 proto=$2 token=$3 old=$4 new=$5 public=$6 peer=$7 single_peer_only=${8:-0}
-case $proto in
-    wg) iface=wg0; conf=/etc/wireguard/wg0.conf ;;
-    awg) iface=miao-awg; conf=/etc/amnezia/amneziawg/miao-awg.conf ;;
-    *) exit 1 ;;
-esac
+mode=$1 token=$2 old=$3 new=$4 public=$5 peer=$6
+proto=wg iface=wg0 conf=/etc/wireguard/wg0.conf
 [[ $token =~ ^[a-f0-9]{32}$ && $old =~ ^[1-9][0-9]{0,4}$ && $new =~ ^[1-9][0-9]{0,4}$ && $old -le 65535 && $new -le 65535 && $old != "$new" ]] || exit 1
 fail() { echo "$*" >&2; exit 1; }
 unit=miaovps-port-$token
@@ -37,9 +33,6 @@ case $mode in
         [[ $("$proto" show "$iface" listen-port) == "$old" ]] || fail 'Current server port differs; check status and pass the actual port'
         peers=$("$proto" show "$iface" peers)
         grep -Fxq -- "$peer" <<< "$peers" || fail 'Client is not registered on this interface'
-        if [[ $single_peer_only == 1 ]]; then
-            [[ $proto == awg && $peers == "$peer" && $(grep -c '^\[Peer\]$' "$conf") == 1 ]] || fail 'Shared AWG listener: automatic port migration is disabled; contact the administrator'
-        fi
         [[ $(config_port "$conf") =~ ^[1-9][0-9]{0,4}$ && $(config_port "$conf") != "$new" ]] || fail 'Disk port is missing or already equals the candidate'
         ! grep -Eiq '^[[:space:]]*SaveConfig[[:space:]]*=[[:space:]]*true' "$conf" || fail 'SaveConfig is incompatible with port trials'
         sockets=$(ss -H -uan "sport = :$new") || fail 'Could not check candidate UDP port'

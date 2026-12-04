@@ -23,9 +23,6 @@ use std::path::{Path, PathBuf};
 // Stage on the same filesystem so a failed write never destroys the active profile.
 pub(crate) struct StagedPrivate(PathBuf);
 impl StagedPrivate {
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
     pub fn install(self, path: &Path) -> Result<()> {
         std::fs::rename(&self.0, path).with_context(|| format!("无法安装 {}", path.display()))
     }
@@ -108,7 +105,7 @@ impl ConnectionProfile {
         let raw = std::fs::read_to_string(&path).with_context(|| {
             format!(
                 "未找到连接配置 {}\n\
-                 先运行: miaovps profile --wg init <server-ip:port> <客户端私钥> <服务器公钥>",
+                 先运行: miaovps profile init <server-ip:port> <客户端私钥> <服务器公钥>",
                 path.display()
             )
         })?;

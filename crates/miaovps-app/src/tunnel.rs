@@ -18,23 +18,6 @@ use std::path::{Path, PathBuf};
 
 /// 状态文件名 —— 位于 data_dir 下
 pub const STATE_FILE: &str = "tunnel-state.json";
-pub const AWG_PROFILE_FILE: &str = "miao-awg-trial.conf";
-
-#[derive(Clone, Copy, Default)]
-pub enum TunnelProtocol {
-    #[default]
-    AmneziaWg,
-    WireGuard,
-}
-
-impl TunnelProtocol {
-    pub fn profile_file(self) -> &'static str {
-        match self {
-            Self::AmneziaWg => AWG_PROFILE_FILE,
-            Self::WireGuard => "profile.json",
-        }
-    }
-}
 
 /// 普通用户 App 向 root daemon 发出的停止请求。
 ///
@@ -201,26 +184,7 @@ impl TunnelState {
     /// 判据是 profile 里的客户端地址是否已绑在某个 TUN 上 —— 比扫进程名
     /// 可靠：进程可能叫任何名字，但地址在网卡上就是在。
     fn probe_external(data_dir: &Path) -> Self {
-        let awg_ip = std::fs::read_to_string(data_dir.join(AWG_PROFILE_FILE))
-            .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    let (key, value) = line.split_once('=')?;
-                    (key.trim() == "Address").then(|| {
-                        value
-                            .trim()
-                            .split('/')
-                            .next()
-                            .unwrap_or_default()
-                            .to_string()
-                    })
-                })
-            });
-        let Some(client_ip) = [profile_client_ip(data_dir), awg_ip]
-            .into_iter()
-            .flatten()
-            .find(|ip| utun_has_address(ip))
-        else {
+        let Some(client_ip) = profile_client_ip(data_dir).filter(|ip| utun_has_address(ip)) else {
             return Self::disconnected();
         };
         let mut state = Self::disconnected();

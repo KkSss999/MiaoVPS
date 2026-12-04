@@ -311,6 +311,38 @@ impl SshSession {
         Ok(out.stdout)
     }
 
+    /// 向远端命令输入数据，不把数据放入命令行或错误日志。
+    pub async fn exec_raw_with_input(
+        &self,
+        command: &str,
+        input: &[u8],
+    ) -> Result<CommandOutput, SshError> {
+        let mut channel = self.session.channel_open_session().await?;
+        channel.exec(true, command).await?;
+        channel.data(input).await?;
+        channel.eof().await?;
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut exit_status = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => {
+                    stdout.push_str(&String::from_utf8_lossy(&data))
+                }
+                russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    stderr.push_str(&String::from_utf8_lossy(&data))
+                }
+                russh::ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                _ => {}
+            }
+        }
+        Ok(CommandOutput {
+            stdout,
+            stderr,
+            exit_status,
+        })
+    }
+
     /// 执行命令并忽略失败，只取 stdout
     ///
     /// 用于探测类命令（如 `which wg`），失败是预期结果之一。

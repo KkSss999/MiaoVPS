@@ -1,8 +1,8 @@
 name: Release
 
 # 版本号只有一个来源：Cargo.toml 的 [workspace.package] version。
-# 改版本号并推到 main 即发布：tag v<version> 不存在就创建，
-# release 不存在就构建三个目标并挂上去。重复推送不会重复发布。
+# 改版本号并推到 main：双平台测试通过后构建，发布时再创建 tag。
+# 已有 release 的版本不会重复发布。
 
 on:
   push:
@@ -18,7 +18,11 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -50,25 +54,41 @@ jobs:
         run: |
           tag="v${{ steps.read.outputs.version }}"
 
-          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            echo "$tag 已存在，跳过打 tag"
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "$tag" -m "$tag"
-            git push origin "$tag"
-            echo "已创建 $tag"
-          fi
-
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "released=true" >> "$GITHUB_OUTPUT"
             echo "$tag 的 release 已存在，跳过构建"
           else
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA" || {
+                echo "$tag 指向其他提交，拒绝发布不匹配的构建" >&2
+                exit 1
+              }
+            fi
             echo "released=false" >> "$GITHUB_OUTPUT"
           fi
 
-  build:
+  build-relay:
     needs: version
+    if: needs.version.outputs.released == 'false'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wss-x86_64-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked -p miaovps-wss --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: miaovps-wss-linux-x86_64
+          path: target/x86_64-unknown-linux-musl/release/miaovps-wss
+          if-no-files-found: error
+
+  build:
+    needs: [version, build-relay]
     if: needs.version.outputs.released == 'false'
     strategy:
       fail-fast: false
@@ -96,7 +116,12 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked -p miaovps-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p miaovps-cli -p miaovps-wss --target ${{ matrix.target }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: miaovps-wss-linux-x86_64
+          path: relay
 
       - name: Package
         env:
@@ -105,7 +130,9 @@ jobs:
         run: |
           name="miaovps-$VERSION-$TARGET"
           mkdir -p "dist/$name"
-          cp "target/$TARGET/release/miaovps" LICENSE "dist/$name/"
+          cp "target/$TARGET/release/miaovps" "target/$TARGET/release/miaovps-wss" LICENSE "dist/$name/"
+          cp relay/miaovps-wss "dist/$name/miaovps-wss-linux-x86_64"
+          chmod 755 "dist/$name/miaovps-wss-linux-x86_64"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
 
       - uses: actions/upload-artifact@v4
@@ -116,6 +143,7 @@ jobs:
 
   release:
     needs: [version, build]
+    if: needs.version.outputs.released == 'false'
     runs-on: ubuntu-latest
     steps:
       # gh release create 需要仓库上下文和完整的 tag 历史（--generate-notes
@@ -134,6 +162,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ needs.version.outputs.version }}
         run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA" || {
+              echo "$TAG 指向其他提交，拒绝发布不匹配的构建" >&2
+              exit 1
+            }
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "$TAG"
+            git push origin "$TAG"
+          fi
           gh release create "$TAG" dist/*.tar.gz \
             --title "$TAG" \
             --generate-notes \

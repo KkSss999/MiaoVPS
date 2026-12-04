@@ -1,7 +1,7 @@
 # MiaoVPS CLI
 
 `miaovps` is the command-line entry point for local server records, SSH-based
-deployment, device-key management, and AmneziaWG/WireGuard tunnel connections.
+deployment, device-key management, and WireGuard tunnel connections.
 
 ## Install
 
@@ -23,7 +23,7 @@ TUN interface and change the routing table.
 | Platform | Requirements |
 | --- | --- |
 | macOS | built-in utun device. Full Tunnel takeover changes the active network service's DNS through `networksetup` and restores it on exit. |
-| Linux | `/dev/net/tun` available (`modprobe tun`) and iproute2 (`ip`). Full Tunnel takes DNS over through systemd-resolved (`resolvectl`) when it runs; otherwise it rewrites `/etc/resolv.conf` only when that file is a regular file, and skips DNS takeover when neither applies. |
+| Linux | `/dev/net/tun` available (`modprobe tun`) and iproute2 (`ip`). Full Tunnel takes DNS over through systemd-resolved (`resolvectl`) when it runs; otherwise it rewrites `/etc/resolv.conf` only when that file is a regular file. It refuses Full Tunnel if DNS cannot be backed up and managed. |
 
 The desktop app launches the tunnel through `pkexec` on Linux, which needs a
 polkit authentication agent in the session.
@@ -37,11 +37,13 @@ miaovps add-server "my-vps" 203.0.113.10 22 ubuntu --key ~/.ssh/id_ed25519
 # 2. Verify the SSH host key independently and add it to ~/.ssh/known_hosts, then inspect.
 miaovps inspect <server-id>
 
-# 3. Allow UDP 52181 in both firewalls, then deploy AWG and create this machine's profile.
+# 3. Deploy WireGuard, register a device and expose TCP 443 for WSS.
 miaovps deploy <server-id> --port 52181
+miaovps add-device <server-id> "My Mac" mac
+miaovps wss deploy <server-id> <device-id>
 
-# 4. Connect using the saved profile.
-sudo miaovps connect --full
+# 4. Select the registered device; this saves its local profile.
+miaovps connect <server-id> --device <device-id> --full
 
 # 5. Stop the tunnel and restore MiaoVPS-owned route and DNS changes.
 sudo miaovps disconnect
@@ -53,36 +55,23 @@ not provide an IPv6 tunnel, so MiaoVPS installs an explicit public-IPv6 reject
 route to prevent silent bypass. Disconnect and fallback remove only rules owned
 by MiaoVPS.
 
-## Choose the protocol
+## Connection profile
 
-`deploy`, `add-device`, `connect`, `validate`, `status`, `list-devices`,
-`profile show` and `export-config` default to AmneziaWG. Use `--wg` explicitly
-for WireGuard; `profile init` is WireGuard-only and requires `--wg`.
-`deploy` and `profile import` save one local AWG profile at
-`~/.miaovps/miao-awg-trial.conf` (or under `MIAOVPS_DATA_DIR`). Use `miaovps validate` to verify it without changing routes.
-A missing or invalid profile never causes a fallback to WireGuard.
+Select a registered device with `miaovps connect <server-id> --device <device-id>`;
+the CLI prepares `profile.json` using its local key. Later connections can use
+`sudo miaovps connect --full`. Omit `--full` for the private VPN subnet only.
+Use `miaovps profile init` to create a profile manually and `miaovps validate` to
+check its authenticated handshake without changing routes.
 
-Use `sudo miaovps connect --wg --full` to use your existing WireGuard profile,
-or include the server and device to select a registered WG peer. Stop the current
-connection before switching protocols. Omit `--full` to route only the private
-VPN subnet. For AWG, normally omit server/device: `deploy` saves one profile and
-registers no device entry. Explicit server/device with AWG only works when the
-profile was produced by `deploy-awg` for an already registered WG peer.
-
-## Set up another AWG device
-
-The administrator runs `miaovps add-device <server-id> "New laptop" --output laptop.conf`
-and sends the private file securely to the new device. The recipient runs
-`miaovps profile import laptop.conf` and `sudo miaovps connect --full`.
-Import checks a real handshake but needs no server record, SSH credentials or
-root. See [Multiple devices](deployment.md#multiple-devices) for details.
+Connections use WSS by default. For an enrolled device, use `miaovps connect <server-id> --device <device-id> --full`.
+See [WSS relay deployment](wss-prototype.md) for enrollment and current limitations.
 
 ## Continuous diagnostics
 
 ```bash
 sudo miaovps connect --full --dev
 # Native WireGuard, with explicit device selection and background mode:
-sudo miaovps connect <server-id> --device <device-id> --wg --full --daemon --dev
+sudo miaovps connect <server-id> --device <device-id> --full --daemon --dev
 ```
 
 `--dev` appends application and protocol engine debug events to
@@ -112,7 +101,10 @@ only after roughly another 30 seconds of continuous unavailability; fresh
 bidirectional confirmation and a usable session permit recovery. Session/replay
 rejections are no longer assumed to be harmless rekey loss.
 
-## Automatic reconnection and port escalation
+## Automatic reconnection
+
+WSS connections reconnect over TCP 443 and never change the server's WireGuard
+UDP port.
 
 A connection is fully torn down and rebuilt after about 45 seconds of continuous
 **unavailable** link state (on top of the initial freshness window). Protocol
@@ -128,24 +120,8 @@ alone are insufficient. An ICMP probe to the VPN gateway generates traffic even
 when idle. After at least 30 seconds with traffic and a healthy session the retry
 is considered established. A later incident starts a new retry sequence.
 
-After **two consecutive failures**, recovery verifies the SSH host key, live VPN
-public key and peer registration and tries the next UDP port on **the same
-protocol**. It changes only the live listen port first; the client must complete
-an authenticated handshake on the candidate before the VPS configuration and
-local profile are updated. If the candidate fails, MiaoVPS tries to restore the old
-port immediately. A server-side timer also restores it after about 60 seconds
-if the client disappears before commit. Port 65535 never wraps. Allow the
-candidate UDP port in both firewalls in advance. Recovery tries at most one
-new port per outage; if that does not restore the tunnel, it stops rather than
-cycling through ports.
-
-Automatic port migration needs an unambiguous local SSH node and is disabled
-for shared AWG listeners. Recipients without SSH should contact the administrator
-if reconnecting fails. Ctrl+C, SIGTERM and daemon stop requests stop recovery.
-Every peer on a shared interface may be interrupted during a manual port test
-and must use the new port after a successful change. AWG and WG listeners stay
-independent. Full tunnel recovery can temporarily route traffic directly;
-it is not a kill switch.
+Ctrl+C, SIGTERM and daemon stop requests stop recovery.
+Full tunnel recovery can temporarily route traffic directly; it is not a kill switch.
 
 ## Command reference
 
@@ -154,16 +130,13 @@ it is not a kill switch.
 | `add-server` / `remove-server` | Add or remove a local VPS record |
 | `list-servers` | List known servers |
 | `inspect` | Run read-only deployment prerequisite checks |
-| `deploy` / `deploy --wg` | Deploy AWG (default) or native WG, or verify a port change |
-| `deploy-awg <server-id> <wg-device-id> <udp-port> <new.conf>` | Optionally reuse an existing WG peer key for a [separate AWG deployment](deployment.md#reuse-an-existing-wireguard-peer-optional) |
-| `add-device <server-id> <name> --output <new.conf>` / `add-device --wg` | Register an AWG peer and save its private config, or register a native WG peer |
-| `list-devices [--wg]` | List the VPS's AWG peers over SSH, or list registered native WG devices |
-| `status [--wg]` | Read remote AWG or native WG status |
-| `export-config` / `export-config --wg <device-id>` | Export the local AWG profile or a registered WG peer |
-| `generate-keypair` | Generate a keypair usable with either protocol |
-| `validate` / `validate --wg` | Validate the saved AWG or WG profile without changing routes |
-| `profile import <device.conf>` | Verify and save an AWG profile without SSH or route changes |
-| `profile show [--wg]` / `profile --wg init` | Inspect the selected profile or create a native WG profile manually |
+| `deploy` | Deploy WireGuard or verify a port change |
+| `add-device` / `list-devices` | Register or list WireGuard devices |
+| `status` | Read remote WireGuard status |
+| `export-config <device-id>` | Export a registered device configuration |
+| `generate-keypair` | Generate a WireGuard keypair |
+| `validate` | Verify WSS TLS and authorization without changing routes or the WG peer endpoint |
+| `profile show` / `profile init` | Inspect or create a local profile |
 | `connect` / `disconnect` | Start or stop the local tunnel |
 
 Use `miaovps --help` and command-specific help as the source of truth for the
@@ -180,6 +153,6 @@ current argument surface.
 - SSH refuses unknown or changed host keys. Add the independently verified key
   to the credential owner's `~/.ssh/known_hosts` before inspecting or deploying.
 - Stop your local tunnel before manually changing a server listen port with
-  `deploy [--wg] --port`. Allow it in both firewalls first. If commit acknowledgement
-  is lost, verify with `status [--wg]` and repeat `deploy [--wg] --port <live-port>`
+  `deploy --port`. Allow it in both firewalls first. If commit acknowledgement
+  is lost, verify with `status` and repeat `deploy --port <live-port>`
   to revalidate and sync the local profile.

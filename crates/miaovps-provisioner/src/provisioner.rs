@@ -127,13 +127,42 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 pub struct PortChange<'a> {
-    pub wireguard: bool,
-    pub single_peer_only: bool,
     pub token: &'a str,
     pub old: u16,
     pub new: u16,
     pub public_key: &'a str,
     pub peer: &'a str,
+}
+
+fn parse_wss_token(response: &str) -> Result<Option<String>, AppError> {
+    if response.trim() == "none" {
+        return Ok(None);
+    }
+    let value = response.strip_prefix("token:").unwrap_or_default();
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(AppError::new(
+            ErrorCode::InternalError,
+            "WSS 节点凭据无效",
+            "拒绝使用格式错误的令牌",
+        ));
+    }
+    Ok(Some(value.to_string()))
+}
+
+pub struct WssDeployment<'a> {
+    pub binary: &'a [u8],
+    pub device_certificate: &'a [u8],
+    pub device_id: &'a str,
+    pub peer: &'a str,
+    pub server_key: &'a str,
+    pub server_ip: std::net::Ipv4Addr,
+    pub token: &'a str,
+    pub expected_pin: &'a str,
+    pub transaction: &'a str,
 }
 
 pub enum PortAction {
@@ -157,48 +186,11 @@ impl SshProvisioner {
         }
     }
 
-    /// Bring up the isolated AWG listener with its initial peer. Only the public key leaves the client.
-    pub async fn deploy_awg_trial(
-        &self,
-        port: u16,
-        peer_public_key: &str,
-    ) -> Result<String, AppError> {
-        let cmd = format!(
-            "bash -c {} -- {port} {}",
-            shell_quote(include_str!("deploy-awg.sh")),
-            shell_quote(peer_public_key)
-        );
-        self.exec_root(&cmd, "deploy-awg").await
-    }
-
-    pub async fn add_awg_peer(&self, public_key: &str, name: &str) -> Result<String, AppError> {
-        let cmd = format!(
-            "python3 -X utf8 -c {} add {} {}",
-            shell_quote(include_str!("awg-peers.py")),
-            shell_quote(public_key),
-            shell_quote(name)
-        );
-        self.exec_root(&cmd, "add-awg-peer").await
-    }
-
-    pub async fn list_awg_peers(&self) -> Result<String, AppError> {
-        let cmd = format!(
-            "python3 -X utf8 -c {} list",
-            shell_quote(include_str!("awg-peers.py"))
-        );
-        self.exec_root(&cmd, "list-awg-peers").await
-    }
-
     /// Query the live listener without returning private or preshared keys.
-    pub async fn listener(&self, wireguard: bool) -> Result<(String, u16), AppError> {
-        let (tool, iface) = if wireguard {
-            ("wg", "wg0")
-        } else {
-            ("awg", "miao-awg")
-        };
+    pub async fn listener(&self) -> Result<(String, u16), AppError> {
         let raw = self
             .exec_root(
-                &format!("test ! -e /run/miaovps-{iface}-port && {tool} show {iface} public-key && {tool} show {iface} listen-port"),
+                "test ! -e /run/miaovps-wg0-port && wg show wg0 public-key && wg show wg0 listen-port",
                 "vpn-listener",
             )
             .await?;
@@ -218,21 +210,19 @@ impl SshProvisioner {
         }
     }
 
-    /// Use the same guarded port transaction for both protocols, without restarting either service.
+    /// Change the WireGuard port transactionally without restarting the service.
     pub async fn switch_port(
         &self,
         change: &PortChange<'_>,
         action: PortAction,
     ) -> Result<(), AppError> {
-        let proto = if change.wireguard { "wg" } else { "awg" };
         let action = match action {
             PortAction::Prepare => "prepare",
             PortAction::Commit => "commit",
             PortAction::Abort => "abort",
         };
-        let single_peer_only = u8::from(change.single_peer_only);
         let cmd = format!(
-            "bash -c {} -- {action} {proto} {} {} {} {} {} {single_peer_only}",
+            "bash -c {} -- {action} {} {} {} {} {}",
             shell_quote(include_str!("switch-port.sh")),
             shell_quote(change.token),
             change.old,
@@ -244,12 +234,126 @@ impl SshProvisioner {
         Ok(())
     }
 
-    pub async fn awg_status(&self) -> Result<String, AppError> {
-        self.exec_root(
-            "awg show miao-awg 2>/dev/null || echo 'not-running'",
-            "awg-show",
-        )
-        .await
+    /// 仅从已管理且权限受限的节点读取现有令牌，供新设备复用。
+    pub async fn wss_existing_token(&self) -> Result<Option<String>, AppError> {
+        let command = r#"set -eu
+root=/etc/miaovps-wss
+if [ ! -e "$root" ] && [ ! -L "$root" ]; then printf 'none\n'; exit 0; fi
+[ -d "$root" ] && [ ! -L "$root" ] && [ -f "$root/managed" ] && [ ! -L "$root/managed" ] && grep -Fxq '# Managed by MiaoVPS WSS' "$root/managed" || exit 1
+owner=$(stat -c %u "$root"); mode=$(stat -c %a "$root")
+[ "$owner" = "$(id -u)" ] && [ "$mode" = 700 ] || exit 1
+if [ ! -e "$root/token" ] && [ ! -L "$root/token" ] && [ ! -e /etc/systemd/system/miaovps-wss.service ] && [ ! -e "$root/server.env" ]; then printf 'none\n'; exit 0; fi
+[ -f "$root/token" ] && [ ! -L "$root/token" ] && [ "$(wc -c < "$root/token")" -eq 64 ] || exit 1
+printf 'token:'; cat "$root/token"
+"#;
+        let response = self.exec_root(command, "wss-bootstrap").await?;
+        parse_wss_token(&response)
+    }
+
+    /// 将程序与公开设备证书放在 SSH 用户的私有暂存目录，随后以 root 安装。
+    pub async fn prepare_wss(&self, request: &WssDeployment<'_>) -> Result<String, AppError> {
+        use sha2::{Digest, Sha256};
+        let err = |detail: String| AppError::new(ErrorCode::InternalError, "WSS 暂存失败", detail);
+        if request.binary.is_empty()
+            || request.binary.len() > 32 * 1024 * 1024
+            || request.device_certificate.len() > 16 * 1024
+        {
+            return Err(err("中继程序或设备证书大小无效".into()));
+        }
+        let output = self
+            .session
+            .exec_raw("umask 077; mktemp -d /tmp/miaovps-wss.XXXXXXXX")
+            .await
+            .map_err(|e| ssh_err("wss-stage", e))?;
+        let stage = output.stdout.trim().to_string();
+        let suffix = stage.strip_prefix("/tmp/miaovps-wss.").unwrap_or_default();
+        if !output.success()
+            || suffix.len() != 8
+            || !suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(err("远端暂存目录无效".into()));
+        }
+        // 即使客户端被终止，暂存的令牌也会在十分钟后清理。
+        let watchdog = format!(
+            "nohup sh -c 'sleep 600; rm -rf -- \"$1\"' _ {} >/dev/null 2>&1 < /dev/null &",
+            shell_quote(&stage)
+        );
+        if !self
+            .session
+            .exec_raw(&watchdog)
+            .await
+            .map_err(|e| ssh_err("wss-stage-watchdog", e))?
+            .success()
+        {
+            return Err(err("无法安排远端暂存清理".into()));
+        }
+        let digest = Sha256::digest(request.binary)
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>();
+        let ip = request.server_ip.to_string();
+        let items: [(&str, &[u8]); 10] = [
+            ("relay", request.binary),
+            ("device.pem", request.device_certificate),
+            ("device-id", request.device_id.as_bytes()),
+            ("peer", request.peer.as_bytes()),
+            ("server-key", request.server_key.as_bytes()),
+            ("server-ip", ip.as_bytes()),
+            ("token", request.token.as_bytes()),
+            ("pin", request.expected_pin.as_bytes()),
+            ("transaction", request.transaction.as_bytes()),
+            ("sha256", digest.as_bytes()),
+        ];
+        let result = async {
+            for (name, bytes) in items {
+                let path = format!("{stage}/{name}");
+                let command = format!("umask 077; set -C; cat > {}", shell_quote(&path));
+                let output = self
+                    .session
+                    .exec_raw_with_input(&command, bytes)
+                    .await
+                    .map_err(|e| ssh_err("wss-upload", e))?;
+                if !output.success() {
+                    return Err(err(format!("上传 {name} 失败")));
+                }
+            }
+            let cmd = format!(
+                "bash -c {} -- prepare {}",
+                shell_quote(include_str!("deploy-wss.sh")),
+                shell_quote(&stage)
+            );
+            self.exec_root(&cmd, "wss-prepare").await
+        }
+        .await;
+        let _ = self
+            .session
+            .exec_raw(&format!("rm -rf -- {}", shell_quote(&stage)))
+            .await;
+        result
+    }
+
+    /// 验证完成后提交；失败或中断由服务端定时回滚。
+    pub async fn finish_wss(&self, transaction: &str, commit: bool) -> Result<(), AppError> {
+        let action = if commit { "commit" } else { "abort" };
+        let cmd = format!(
+            "bash -c {} -- {action} {}",
+            shell_quote(include_str!("deploy-wss.sh")),
+            shell_quote(transaction)
+        );
+        self.exec_root(&cmd, "wss-finish").await?;
+        Ok(())
+    }
+
+    /// 撤销设备证书并重启中继，关闭已建立的 WSS 会话。
+    pub async fn revoke_wss(&self, device: &str, transaction: &str) -> Result<(), AppError> {
+        let cmd = format!(
+            "bash -c {} -- revoke {} {}",
+            shell_quote(include_str!("deploy-wss.sh")),
+            shell_quote(device),
+            shell_quote(transaction),
+        );
+        self.exec_root(&cmd, "wss-revoke").await?;
+        Ok(())
     }
 
     /// 结束短命部署命令持有的 SSH 会话。
@@ -940,7 +1044,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn port_transaction_rolls_back_or_commits_for_both_protocols() {
+    fn port_transaction_rolls_back_or_commits() {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/test-port-transaction.sh");
         assert!(std::process::Command::new("bash")
@@ -951,14 +1055,26 @@ mod tests {
     }
 
     #[test]
-    fn awg_enrollment_preserves_the_original_peer_and_retries_safely() {
+    fn wss_bootstrap_accepts_only_a_complete_token() {
+        assert_eq!(parse_wss_token("none\n").unwrap(), None);
+        let token = "a".repeat(64);
+        assert_eq!(
+            parse_wss_token(&format!("token:{token}")).unwrap(),
+            Some(token)
+        );
+        assert!(parse_wss_token("token:short").is_err());
+        assert!(parse_wss_token(&format!("token:{}", "Z".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn wss_deployment_is_transactional() {
         assert!(std::process::Command::new("bash")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../scripts/test-awg-peers.sh"
+                "/../../scripts/test-wss-deployment.sh"
             ))
             .status()
-            .expect("run AWG enrollment simulation")
+            .expect("run WSS deployment simulation")
             .success());
     }
 

@@ -3,12 +3,12 @@
 //! 串联所有后端 crate，验证端到端流程：
 //!   添加服务器 → 环境检测 → 部署 WireGuard → 添加设备 → 导出配置
 
-mod awg;
 mod dns;
 mod logging;
 mod net;
 mod profile;
 mod recovery;
+mod wss;
 
 use anyhow::{Context, Result};
 use miaovps_app::credentials::ServerCredential;
@@ -89,18 +89,14 @@ async fn main() -> Result<()> {
         "remove-server" => cmd_remove_server(&args).await?,
         "list-servers" => cmd_list_servers().await?,
         "inspect" => cmd_inspect(&args).await?,
-        "deploy" if uses_wireguard(&args) => cmd_deploy(&without_wg(&args)).await?,
-        "deploy" => awg::deploy_default(&args).await?,
-        "deploy-awg" => awg::deploy_trial(&args[2..]).await?,
-        "list-devices" if !uses_wireguard(&args) => awg::list_device(&args[2..]).await?,
-        "add-device" if uses_wireguard(&args) => cmd_add_device(&without_wg(&args)).await?,
-        "add-device" => awg::add_device(&args[2..]).await?,
-        "list-devices" => cmd_list_devices(&without_wg(&args)).await?,
-        "status" => cmd_status(&without_wg(&args), uses_wireguard(&args)).await?,
-        "export-config" if !uses_wireguard(&args) => awg::export(&args[2..])?,
-        "export-config" => cmd_export_config(&without_wg(&args)).await?,
+        "deploy" => cmd_deploy(&args).await?,
+        "add-device" => cmd_add_device(&args).await?,
+        "list-devices" => cmd_list_devices(&args).await?,
+        "status" => cmd_status(&args).await?,
+        "export-config" => cmd_export_config(&args).await?,
         "generate-keypair" => cmd_generate_keypair(),
         "validate" => cmd_validate(&args).await?,
+        "wss" => wss::command(&args).await?,
         "profile" => cmd_profile(&args).await?,
         "__prepare-profile" => cmd_prepare_profile(&args).await?,
         "connect" => {
@@ -129,38 +125,23 @@ fn print_help() {
     println!("  remove-server <server-id>                删除本地 VPS 节点记录");
     println!("  list-servers                             列出所有服务器");
     println!("  inspect <server-id>                      环境检测");
-    println!("  deploy [--wg] <server-id> [--port <udp-port>]  部署或验证换口（默认 AWG）");
-    println!(
-        "  deploy-awg <server-id> <wg-device-id> <udp-port> <new.conf>  用已有设备密钥部署 AWG"
-    );
-    println!("  add-device <server-id> <name> --output <new.conf>  添加 AWG 设备并生成配置");
-    println!("  add-device --wg <server-id> <name> [type]   添加原生 WireGuard 设备");
-    println!("  list-devices [--wg] <server-id>              列出设备（默认 AWG）");
-    println!("  status [--wg] <server-id>                   查看服务状态（默认 AWG）");
-    println!("  export-config                               导出本机 AWG 配置");
-    println!("  export-config --wg <device-id>              导出原生 WireGuard 配置");
-    println!("  generate-keypair                            生成 AWG / WireGuard 通用密钥对");
+    println!("  deploy <server-id> [--port <udp-port>]  部署 WireGuard 或验证换口");
+    println!("  add-device <server-id> <name> [type]   添加设备");
+    println!("  list-devices <server-id>              列出设备");
+    println!("  status <server-id>                    查看服务状态");
+    println!("  export-config <device-id>             导出 WireGuard 配置");
+    println!("  generate-keypair                       生成 WireGuard 密钥对");
     println!();
     println!("连接管理:");
-    println!("  validate [--wg]                               验证已保存的连接（不切路由）");
-    println!("  validate --wg <ip:port> <client-priv> <server-pub> 验证指定的原生 WireGuard 连接");
-    println!("  profile --wg init <ip:port> <client-priv> <server-pub> [client-ip] [peer-ip]");
-    println!("  profile import <device.conf>                   验证并导入 AWG 配置（无需 SSH）");
-    println!("  profile show [--wg]                            查看当前配置");
-    println!(
-        "  connect [server-id] [--device <device-id>] [--wg] [--full] [--port <udp-port>] [--skip-validate] [--daemon] [--dev] 建立隧道 (需 sudo)"
-    );
-    println!(
-        "                                                默认 AmneziaWG（{}），--wg 使用原生 WireGuard",
-        awg::PROFILE_FILE
-    );
-    println!("                                                --daemon 后台运行并写状态文件");
-    println!(
-        "                                                --dev 追加详细日志到 ~/.miaovps/tunnel-dev.log（自动轮转）"
-    );
-    println!(
-        "                                                Full Tunnel 会阻止公网 IPv6，避免未受保护的 IPv6 直连"
-    );
+    println!("  validate [<ip:port> <client-priv> <server-pub>] 验证连接（不切路由）");
+    println!("  profile init <ip:port> <client-priv> <server-pub> [client-ip] [peer-ip]");
+    println!("  profile show                          查看当前配置");
+    println!("  connect [server-id] [--device <device-id>] [--full] [--daemon] [--dev]");
+    println!("  --daemon 后台运行；--dev 追加详细日志");
+    println!("  Full Tunnel 会阻止公网 IPv6，避免未受保护的 IPv6 直连");
+    println!("  wss deploy <server-id> <device-id> [linux-relay] 自动部署并验证中继");
+    println!("  wss client <server-id> <device-id>              启动本地中继桥接");
+    println!("  wss revoke <server-id> <device-id>              撤销设备 WSS 证书");
     println!("  disconnect                                    停止隧道并清理路由");
     println!();
     println!("典型流程: inspect <server-id> → deploy <server-id> → sudo miaovps connect --full");
@@ -281,15 +262,6 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-/// The flag is reserved only for protocol-specific commands.
-fn without_wg(args: &[String]) -> Vec<String> {
-    args.iter()
-        .enumerate()
-        .filter(|(i, arg)| *i < 2 || *arg != "--wg")
-        .map(|(_, arg)| arg.clone())
-        .collect()
-}
-
 /// 按 ID 前缀查服务器 —— 命令行里让用户敲完整 UUID 不现实
 async fn resolve_server_id(svc: &AppService, prefix: &str) -> Result<String> {
     let servers = svc.list_servers().await?;
@@ -384,7 +356,7 @@ async fn cmd_inspect(args: &[String]) -> Result<()> {
 
 async fn cmd_deploy(args: &[String]) -> Result<()> {
     let Some(prefix) = args.get(2).filter(|value| !value.starts_with("--")) else {
-        anyhow::bail!("用法: miaovps deploy --wg <server-id> [--port <udp-port>]");
+        anyhow::bail!("用法: miaovps deploy <server-id> [--port <udp-port>]");
     };
 
     let svc = open_service().await?;
@@ -406,20 +378,11 @@ async fn cmd_deploy(args: &[String]) -> Result<()> {
                     && profile.server_public_key == node.server_public_key,
                 "请先保存与该节点及设备匹配的 WG profile"
             );
-            change_listener(
-                &svc,
-                &server,
-                &profile,
-                Default::default(),
-                true,
-                None,
-                Some(port),
-            )
-            .await?;
+            change_listener(&svc, &server, &profile, port).await?;
             println!("✓ WG 服务端和本机配置已校对: UDP {port}");
         } else {
             println!(
-                "WG 节点已存在；用 status --wg {prefix} 检查运行状态，或 deploy --wg {prefix} --port <port> 安全换口"
+                "WG 节点已存在；用 status {prefix} 检查运行状态，或 deploy {prefix} --port <port> 安全换口"
             );
         }
         return Ok(());
@@ -463,7 +426,7 @@ async fn cmd_deploy(args: &[String]) -> Result<()> {
             if let Some(pk) = &progress.server_public_key {
                 println!("  服务器公钥: {}", pk);
             }
-            println!("\n下一步: miaovps add-device --wg {} <设备名>", prefix);
+            println!("\n下一步: miaovps add-device {} <设备名>", prefix);
         }
         _ => {
             println!("❌ 部署未完成 (状态: {:?})", progress.status);
@@ -519,7 +482,7 @@ fn connect_port_arg(args: &[String]) -> Result<Option<u16>> {
     while index < args.len() {
         match args[index].as_str() {
             value if index == 2 && !value.starts_with("--") => index += 1,
-            "--full" | "--skip-validate" | "--daemon" | "--dev" | "--wg" => index += 1,
+            "--full" | "--skip-validate" | "--daemon" | "--dev" | "--wss" => index += 1,
             "--device" => {
                 if !args
                     .get(index + 1)
@@ -568,7 +531,7 @@ fn connect_target_args(args: &[String]) -> Result<(Option<String>, Option<String
                 }
                 index += 2;
             }
-            "--full" | "--skip-validate" | "--daemon" | "--dev" | "--wg" => index += 1,
+            "--full" | "--skip-validate" | "--daemon" | "--dev" | "--wss" => index += 1,
             "--port" => index += 2,
             "--proxy" => anyhow::bail!(
                 "WireGuard 使用 UDP，不支持 HTTP/SOCKS --proxy；请使用 --port <udp-port>"
@@ -712,7 +675,7 @@ fn spawn_elevated(args: &[String]) -> Result<()> {
 
 async fn cmd_add_device(args: &[String]) -> Result<()> {
     let Some(prefix) = args.get(2) else {
-        eprintln!("用法: miaovps add-device --wg <server-id> <name> [type]");
+        eprintln!("用法: miaovps add-device <server-id> <name> [type]");
         std::process::exit(1);
     };
     let name = args.get(3).cloned().unwrap_or_else(|| "My Device".into());
@@ -739,14 +702,14 @@ async fn cmd_add_device(args: &[String]) -> Result<()> {
     println!("  地址:   {}", device.vpn_address);
     println!("\nWireGuard 配置:\n");
     println!("{}", config);
-    println!("私钥已存入系统 Keychain，可随时用以下命令重新导出:");
-    println!("  miaovps export-config --wg {}", &device.id[..8]);
+    println!("私钥已安全保存在本机，可随时用以下命令重新导出:");
+    println!("  miaovps export-config {}", &device.id[..8]);
     Ok(())
 }
 
 async fn cmd_list_devices(args: &[String]) -> Result<()> {
     let prefix = args.get(2).cloned().unwrap_or_else(|| {
-        eprintln!("用法: miaovps list-devices --wg <server-id>");
+        eprintln!("用法: miaovps list-devices <server-id>");
         std::process::exit(1);
     });
 
@@ -780,27 +743,12 @@ async fn cmd_list_devices(args: &[String]) -> Result<()> {
 //  status / export-config / generate-keypair
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-async fn cmd_status(args: &[String], wireguard: bool) -> Result<()> {
+async fn cmd_status(args: &[String]) -> Result<()> {
     let [prefix] = &args[2..] else {
-        anyhow::bail!("用法: miaovps status [--wg] <server-id>");
+        anyhow::bail!("用法: miaovps status <server-id>");
     };
     let svc = open_service().await?;
     let server_id = resolve_server_id(&svc, prefix).await?;
-    if !wireguard {
-        let server = svc.db.get_server(&server_id).await?.context("节点不存在")?;
-        let ssh = miaovps_app::session::open_provisioner(&server, &svc.cred_dir, None).await?;
-        let status = ssh.awg_status().await?;
-        let _ = ssh.disconnect().await;
-        println!(
-            "{}",
-            if status.trim() == "not-running" {
-                "AmneziaWG 未运行。"
-            } else {
-                status.trim()
-            }
-        );
-        return Ok(());
-    }
     let status = svc.server_status(server_id.clone()).await?;
 
     if status.contains("not-running") {
@@ -827,7 +775,7 @@ async fn cmd_status(args: &[String], wireguard: bool) -> Result<()> {
 
 async fn cmd_export_config(args: &[String]) -> Result<()> {
     let Some(prefix) = args.get(2) else {
-        eprintln!("用法: miaovps export-config --wg <device-id>");
+        eprintln!("用法: miaovps export-config <device-id>");
         std::process::exit(1);
     };
 
@@ -856,7 +804,7 @@ async fn cmd_export_config(args: &[String]) -> Result<()> {
 
 fn cmd_generate_keypair() {
     let kp = wg::generate_keypair();
-    println!("AWG / WireGuard 通用密钥对:");
+    println!("WireGuard 密钥对:");
     println!("  私钥: {}", kp.private_key);
     println!("  公钥: {}", kp.public_key);
     println!("\n⚠ 请妥善保管私钥，不要分享给他人。");
@@ -867,48 +815,35 @@ fn cmd_generate_keypair() {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 async fn cmd_validate(args: &[String]) -> Result<()> {
-    let (server_addr, client_private_key, server_public_key, framing) = match &args[2..] {
-        [] => {
-            let (profile, framing) = awg::load(&data_dir())?;
-            (
-                profile.server_addr()?,
-                profile.client_private_bytes()?,
-                profile.server_public_bytes()?,
-                Some(framing),
-            )
-        }
-        [flag] if flag == "--wg" => {
-            let profile = ConnectionProfile::load(&data_dir())?;
-            (
-                profile.server_addr()?,
-                profile.client_private_bytes()?,
-                profile.server_public_bytes()?,
-                None,
-            )
-        }
-        [flag, endpoint, private, public] if flag == "--wg" => (
+    if args.len() == 2 {
+        let profile = ConnectionProfile::load(&data_dir())?;
+        wss::probe_profile(&profile)
+            .await
+            .context("WSS 验证失败，未修改路由")?;
+        println!(
+            "✓ WSS 服务端指纹、设备 mTLS 和中继鉴权通过；未发送 WireGuard 握手，也未修改路由。"
+        );
+        return Ok(());
+    }
+    let (server_addr, client_private_key, server_public_key) = match &args[2..] {
+        [endpoint, private, public] => (
             endpoint
                 .parse()
                 .context("服务器地址格式错误 (应为 IP:PORT)")?,
             decode_key(private, "客户端私钥")?,
             decode_key(public, "服务器公钥")?,
-            None,
         ),
         _ => anyhow::bail!(
-            "用法: miaovps validate [--wg] 或 validate --wg <ip:port> <client-private-key> <server-public-key>"
+            "用法: miaovps validate [<ip:port> <client-private-key> <server-public-key>]"
         ),
     };
-    println!("🔍 MiaoVPS 连接验证");
+    println!("🔍 MiaoVPS WireGuard UDP 直连验证（可能改变服务端 peer 端点）");
     println!("  服务器: {}", server_addr);
     println!("  客户端公钥: {}", derive_public_key(&client_private_key));
     println!();
     println!("正在分步验证链路（不会切换路由，安全）...\n");
 
-    let mut validator =
-        ConnectionValidator::new(server_addr, client_private_key, server_public_key);
-    if let Some(framing) = framing {
-        validator = validator.with_amnezia(framing);
-    }
+    let validator = ConnectionValidator::new(server_addr, client_private_key, server_public_key);
     let results = validator.validate_all().await;
 
     let mut all_ok = true;
@@ -924,10 +859,7 @@ async fn cmd_validate(args: &[String]) -> Result<()> {
     println!();
     if all_ok {
         println!("🎉 全部验证通过！服务器链路正常，可以安全连接。");
-        println!(
-            "   下一步: sudo miaovps connect{}",
-            if framing.is_none() { " --wg" } else { "" }
-        );
+        println!("   下一步: sudo miaovps connect");
     } else {
         anyhow::bail!(
             "验证失败：请检查 UDP {}、服务端 peer 与协议配置",
@@ -1013,6 +945,12 @@ fn publish_state(
 /// Own the entire lifecycle: a restart is requested only after the old session
 /// has joined its threads and restored its routes/DNS.
 async fn cmd_connect(args: &[String]) -> Result<()> {
+    let mut args = args.to_vec();
+    let (server, device) = connect_target_args(&args)?;
+    if let (Some(server), None) = (server, device) {
+        let device = wss::infer_device(&server).await?;
+        args.extend(["--device".into(), device]);
+    }
     let mut guard = None;
     if is_root()
         && (!args.iter().any(|a| a == "--daemon") || std::env::var_os(DAEMON_MARKER).is_some())
@@ -1020,7 +958,7 @@ async fn cmd_connect(args: &[String]) -> Result<()> {
         guard = Some(lock_tunnel()?);
     }
     let _guard = guard;
-    let result = supervise_connection(args.to_vec()).await;
+    let result = supervise_connection(args.clone()).await;
     let daemon_child =
         std::env::var_os(DAEMON_MARKER).is_some() && args.iter().any(|a| a == "--daemon");
     if daemon_child && result.is_ok() {
@@ -1050,7 +988,7 @@ fn lock_tunnel() -> Result<std::fs::File> {
     Ok(file)
 }
 
-async fn supervise_connection(mut current_args: Vec<String>) -> Result<()> {
+async fn supervise_connection(current_args: Vec<String>) -> Result<()> {
     use recovery::SessionExit;
     let mut policy = recovery::RecoveryPolicy::default();
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -1074,36 +1012,7 @@ async fn supervise_connection(mut current_args: Vec<String>) -> Result<()> {
         if *stop_rx.borrow() || TunnelState::stop_requested(&data_dir()) {
             return Ok(());
         }
-        if policy.ended(outcome) {
-            anyhow::ensure!(
-                !policy.tried_port(),
-                "新端口已通过握手，但完整隧道未恢复；停止继续换口，请检查数据转发和防火墙"
-            );
-            // SSH and the real handshake must use the restored direct route.
-            let deployment = tokio::select! {
-                result = tokio::time::timeout(Duration::from_secs(45), redeploy_next_port(&current_args)) => {
-                    result.context("换口操作超时；未提交的端口会自动恢复")?
-                },
-                _ = wait_for_stop_request() => {
-                    tracing::warn!("[恢复] 收到停止请求，未提交的端口由服务端定时恢复");
-                    return Ok(());
-                },
-                _ = stop_rx.changed() => {
-                    tracing::warn!("[恢复] 用户停止换口，未提交的端口由服务端定时恢复");
-                    return Ok(());
-                }
-            };
-            match deployment {
-                Ok(port) => {
-                    current_args = recovery::with_port(&current_args, port);
-                    policy.migrated();
-                }
-                Err(error) => {
-                    tracing::error!(%error, "[恢复] 端口迁移未完成，停止自动部署");
-                    return Err(error);
-                }
-            }
-        }
+        policy.ended(outcome);
         tracing::warn!("[恢复] 即将完整重连（重建 TUN、socket 与会话）");
         // Stop/disconnect must also work in the gap between sessions.
         tokio::select! {
@@ -1124,75 +1033,14 @@ async fn wait_for_stop_request() {
     }
 }
 
-async fn redeploy_next_port(args: &[String]) -> Result<u16> {
-    let wireguard = uses_wireguard(args);
-    let dir = data_dir();
-    let (profile, framing) = if wireguard {
-        (ConnectionProfile::load(&dir)?, Default::default())
-    } else {
-        anyhow::ensure!(
-            dir.join("miaovps.db").is_file(),
-            "本机没有 VPS 管理记录，无法自动换口；请联系管理员核对服务端端口"
-        );
-        awg::load(&dir)?
-    };
-    let expected = connect_port_arg(args)?.unwrap_or(profile.server_addr()?.port());
-    let svc = open_service().await?;
-    let (selected, _) = connect_target_args(args)?;
-    let server = if let Some(prefix) = selected {
-        let id = resolve_server_id(&svc, &prefix).await?;
-        svc.db.get_server(&id).await?.context("节点不存在")?
-    } else {
-        let host = profile.server_ip()?;
-        let mut matches = Vec::new();
-        for server in svc
-            .list_servers()
-            .await?
-            .into_iter()
-            .filter(|s| s.host == host && s.status.permits_deployment())
-        {
-            if !wireguard
-                || svc
-                    .db
-                    .get_wg_node(&server.id)
-                    .await?
-                    .is_some_and(|n| n.server_public_key == profile.server_public_key)
-            {
-                matches.push(server);
-            }
-        }
-        anyhow::ensure!(
-            matches.len() == 1,
-            "无法唯一确定 SSH 节点；请确认本地节点记录或显式选择节点"
-        );
-        matches.remove(0)
-    };
-    tracing::warn!(server_id=%server.id, wireguard, "[恢复] 连续重连失败，校验当前协议的下一端口");
-    change_listener(
-        &svc,
-        &server,
-        &profile,
-        framing,
-        wireguard,
-        Some(expected),
-        None,
-    )
-    .await
-}
-
-async fn probe_listener(
-    profile: &ConnectionProfile,
-    framing: miaovps_connect::awg::Framing,
-    port: u16,
-) -> Result<()> {
+async fn probe_listener(profile: &ConnectionProfile, port: u16) -> Result<()> {
     let mut endpoint = profile.server_addr()?;
     endpoint.set_port(port);
     let probe = miaovps_connect::tunnel::WireGuardHandshaker::new(
         profile.client_private_bytes()?,
         profile.server_public_bytes()?,
         endpoint,
-    )
-    .with_framing(framing);
+    );
     let mut result = probe.try_handshake().await;
     if result.is_err() {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1205,10 +1053,7 @@ async fn change_listener(
     svc: &AppService,
     server: &Server,
     profile: &ConnectionProfile,
-    framing: miaovps_connect::awg::Framing,
-    wireguard: bool,
-    expected: Option<u16>,
-    requested: Option<u16>,
+    new: u16,
 ) -> Result<u16> {
     use miaovps_provisioner::{PortAction, PortChange};
     let _lock = svc.deployment_lock()?;
@@ -1216,53 +1061,32 @@ async fn change_listener(
         server.host == profile.server_ip()? && server.status.permits_deployment(),
         "SSH 节点与当前端点不匹配，或尚未完成检测"
     );
-    let mut node = if wireguard {
-        let node = svc
-            .db
-            .get_wg_node(&server.id)
-            .await?
-            .context("未找到 WG 节点记录")?;
-        anyhow::ensure!(
-            node.server_public_key == profile.server_public_key,
-            "本地 WG 节点公钥与 profile 不符"
-        );
-        Some(node)
-    } else {
-        None
-    };
+    let mut node = svc
+        .db
+        .get_wg_node(&server.id)
+        .await?
+        .context("未找到 WG 节点记录")?;
+    anyhow::ensure!(
+        node.server_public_key == profile.server_public_key,
+        "本地 WG 节点公钥与 profile 不符"
+    );
     let ssh = miaovps_app::session::open_provisioner(server, &svc.cred_dir, None).await?;
-    let (key, old) = ssh.listener(wireguard).await?;
+    let (key, old) = ssh.listener().await?;
     anyhow::ensure!(
         key == profile.server_public_key,
         "服务端 VPN 公钥与 profile 不符"
     );
     // Do not replace the configured key or mutate either protocol on a mere timeout.
     // The remote port transaction checks the live key and peer before binding the port.
-    let new = if let Some(port) = requested {
-        port
-    } else if expected == Some(old) {
-        recovery::next_port(old)?
-    } else {
-        // A previous commit or manual change may have succeeded despite a dropped reply.
-        old
-    };
     let dir = data_dir();
-    let path;
-    let staged = if wireguard {
-        path = ConnectionProfile::path(&dir);
-        let mut updated = profile.clone();
-        let mut addr = updated.server_addr()?;
-        addr.set_port(new);
-        updated.server_endpoint = addr.to_string();
-        updated.stage(&dir)?
-    } else {
-        path = dir.join(awg::PROFILE_FILE);
-        awg::stage_port(&path, profile, new)?
-    };
+    let path = ConnectionProfile::path(&dir);
+    let mut updated = profile.clone();
+    let mut addr = updated.server_addr()?;
+    addr.set_port(new);
+    updated.server_endpoint = addr.to_string();
+    let staged = updated.stage(&dir)?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let change = PortChange {
-        wireguard,
-        single_peer_only: !wireguard && requested.is_none(),
         token: &token,
         old,
         new,
@@ -1277,7 +1101,7 @@ async fn change_listener(
         .await
         .context("换口 SSH 响应超时；未提交的端口会自动恢复")??;
     }
-    if let Err(error) = probe_listener(profile, framing, new).await {
+    if let Err(error) = probe_listener(profile, new).await {
         if old != new
             && !matches!(
                 tokio::time::timeout(
@@ -1305,20 +1129,14 @@ async fn change_listener(
     staged
         .install(&path)
         .context("远端已验证；本机保存失败，请核对 status 后重新执行 deploy --port")?;
-    if let Some(node) = node.as_mut() {
-        node.listen_port = new;
-        svc.db.upsert_wg_node(node).await?;
-    }
+    node.listen_port = new;
+    svc.db.upsert_wg_node(&node).await?;
     svc.db
         .update_server_status(&server.id, &miaovps_core::ServerStatus::Online)
         .await?;
-    tracing::info!(old, new, wireguard, "[恢复] 已验证并保存服务端 UDP 端口");
+    tracing::info!(old, new, "[恢复] 已验证并保存服务端 UDP 端口");
     let _ = ssh.disconnect().await;
     Ok(new)
-}
-
-fn uses_wireguard(args: &[String]) -> bool {
-    args.iter().skip(2).any(|arg| arg == "--wg")
 }
 
 async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::SessionExit> {
@@ -1328,10 +1146,14 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     if server_prefix.is_some() != device_prefix.is_some() {
         anyhow::bail!("显式连接节点时必须同时指定 server-id 和 --device <device-id>");
     }
-    let wireguard = uses_wireguard(args);
     let skip_validate = flags.contains(&"--skip-validate");
     let full_tunnel = flags.contains(&"--full");
     let daemon = flags.contains(&"--daemon");
+    anyhow::ensure!(
+        port_override.is_none(),
+        "WSS 使用 TCP 443，不能指定 WireGuard UDP 端口"
+    );
+    anyhow::ensure!(!skip_validate, "WSS 连接必须先验证握手，不能跳过验证");
 
     if !retrying && TunnelState::load(&data_dir()).occupies_tunnel() {
         anyhow::bail!("已有 MiaoVPS 隧道运行；请先断开，再切换协议");
@@ -1340,11 +1162,11 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     // 权限先查 — 创建 TUN 和改路由都需要 root，
     // 没有权限就别让用户白等几秒验证
     if !is_root() {
-        if server_prefix.is_some() || !wireguard {
+        if server_prefix.is_some() {
             return spawn_elevated(args).map(|_| recovery::SessionExit::Stopped);
         }
         anyhow::bail!(
-            "创建 TUN 接口和修改路由需要 root 权限。请使用: sudo miaovps connect --wg{}{}",
+            "创建 TUN 接口和修改路由需要 root 权限。请使用: sudo miaovps connect{}{}",
             if full_tunnel { " --full" } else { "" },
             port_override
                 .map(|port| format!(" --port {port}"))
@@ -1354,7 +1176,7 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
 
     // 兼容用户直接写 `sudo miaovps connect <server> --device ...` 的用法。
     // 不能在 root 进程中直接访问原用户 Keychain，否则会沿用旧 profile。
-    if let Some(server_prefix) = server_prefix.as_deref().filter(|_| wireguard && !retrying) {
+    if let Some(server_prefix) = server_prefix.as_deref().filter(|_| !retrying) {
         if std::env::var_os("SUDO_USER").is_some() {
             prepare_selected_profile_as_user(server_prefix, device_prefix.as_deref())?;
         } else {
@@ -1374,24 +1196,8 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     }
     let is_daemon_child = daemon && std::env::var_os(DAEMON_MARKER).is_some();
 
-    let (mut profile, framing) = if wireguard {
-        (
-            ConnectionProfile::load(&data_dir())?,
-            miaovps_connect::awg::Framing::default(),
-        )
-    } else {
-        let (profile, framing) = awg::load(&data_dir())?;
-        if let (Some(server), Some(device)) = (&server_prefix, &device_prefix) {
-            awg::check_target(&profile, server, device).await?;
-        }
-        (profile, framing)
-    };
-    let protocol = if wireguard { "WireGuard" } else { "AmneziaWG" };
-    if let Some(port) = port_override {
-        let mut endpoint = profile.server_addr()?;
-        endpoint.set_port(port);
-        profile.server_endpoint = endpoint.to_string();
-    }
+    let profile = ConnectionProfile::load(&data_dir())?;
+    let protocol = "WireGuard over WSS";
     // Only IPv4 listener endpoints are supported on this TUN path.
     let endpoint = profile.server_addr()?;
     anyhow::ensure!(
@@ -1412,11 +1218,19 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
             "配置不自洽：profile 记录的客户端公钥与私钥不匹配\n\
              记录: {}\n\
              实际: {}\n\
-             重新部署 AWG 或运行 profile --wg init 修复原生 WireGuard 配置",
+             运行 profile init 修复 WireGuard 配置",
             profile.client_public_key,
             derived
         );
     }
+
+    let (wss_server, wss_device) = match (server_prefix.as_deref(), device_prefix.as_deref()) {
+        (Some(server), Some(device)) => (server.to_string(), device.to_string()),
+        (None, None) => wss::infer_target(&profile).await?,
+        _ => unreachable!("节点和设备必须同时指定"),
+    };
+    let (mut bridge, bridge_socket, validation_socket) =
+        wss::start_tunnel(&wss_server, &wss_device, &profile).await?;
 
     let tunnel_mode = if full_tunnel {
         TunnelMode::Full
@@ -1447,7 +1261,7 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
         state.save(&data_dir()).context("无法写入隧道启动状态")?;
     }
 
-    println!("🔗 MiaoVPS {protocol} → {server_addr}");
+    println!("🔗 MiaoVPS {protocol} → {vps_ip}:443");
     println!("  客户端公钥: {}", short_key(&profile.client_public_key));
     println!("  服务器公钥: {}", short_key(&profile.server_public_key));
     println!(
@@ -1463,41 +1277,30 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     // ── 1. 验证 ──
     let mut startup_sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    if skip_validate {
-        println!("[1/4] ⏭ 跳过验证");
-    } else {
-        println!("[1/4] 验证链路...");
-        let mut validator = ConnectionValidator::new(server_addr, client_priv, server_pub);
-        if !wireguard {
-            validator = validator.with_amnezia(framing);
-        }
-        let results = tokio::select! {
-            results = validator.validate_all() => results,
-            _ = tokio::signal::ctrl_c() => return Ok(recovery::SessionExit::Stopped),
-            _ = startup_sigterm.recv() => return Ok(recovery::SessionExit::Stopped),
-            _ = wait_for_stop_request(), if is_daemon_child => return Ok(recovery::SessionExit::Stopped),
-        };
-        for r in &results {
-            println!(
-                "  {} {} ({}ms)",
-                if r.success { "✅" } else { "❌" },
-                r.step,
-                r.duration_ms
-            );
-            if !r.success {
-                println!("     {}", r.detail);
-                if r.timed_out {
-                    tracing::warn!(step = %r.step, "[恢复] 无认证握手响应");
-                    return Ok(recovery::SessionExit::RetryFailed);
-                }
-                anyhow::bail!(
-                    "验证失败，未切换任何路由。\n\
-                     确认公钥 {} 已注册到 VPS 的 {protocol} peer 列表",
-                    short_key(&profile.client_public_key)
-                );
+    println!("[1/4] 验证 WSS 与 WireGuard 握手...");
+    let handshaker = miaovps_connect::tunnel::WireGuardHandshaker::new(
+        client_priv,
+        server_pub,
+        validation_socket.peer_addr()?,
+    );
+    let verified = tokio::select! {
+        result = async {
+            for _ in 0..3 {
+                if handshaker.try_handshake_on(&validation_socket).await.is_ok() { return true; }
             }
-        }
+            false
+        } => result,
+        _ = tokio::signal::ctrl_c() => return Ok(recovery::SessionExit::Stopped),
+        _ = startup_sigterm.recv() => return Ok(recovery::SessionExit::Stopped),
+        _ = wait_for_stop_request(), if is_daemon_child => return Ok(recovery::SessionExit::Stopped),
+    };
+    if !verified {
+        tracing::warn!("[恢复] WSS 或 WireGuard 认证握手未通过，未修改路由");
+        return Ok(recovery::SessionExit::RetryFailed);
     }
+    println!("  ✅ WSS 双向 TLS 和 WireGuard 认证握手通过");
+    drop(validation_socket);
+    bridge_socket.set_nonblocking(false)?;
 
     // ── 2. 创建 TUN ──
     println!("[2/4] 创建虚拟网卡...");
@@ -1519,17 +1322,14 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
 
     // DNS 原始状态必须在任何修改前抓取
     let dns_backup = if full_tunnel {
-        match dns::DnsBackup::capture(&data_dir(), &tun_name) {
-            Ok(b) => {
-                println!("  DNS 原始配置已备份: {}", b.describe());
-                Some(b)
-            }
-            Err(e) => {
-                // 抓不到就不接管 — 改了却无法还原比 DNS 泄露更糟
-                println!("  ⚠ 无法备份 DNS，跳过 DNS 接管: {e}");
-                None
-            }
-        }
+        anyhow::ensure!(
+            !profile.dns.is_empty(),
+            "Full Tunnel 缺少 DNS 配置，未切换路由"
+        );
+        let backup =
+            dns::DnsBackup::capture(&data_dir(), &tun_name).context("无法备份 DNS，未切换路由")?;
+        println!("  DNS 原始配置已备份: {}", backup.describe());
+        Some(backup)
     } else {
         None
     };
@@ -1581,20 +1381,20 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     if full_tunnel && dns_backup.is_some() && !profile.dns.is_empty() {
         match dns::apply(&profile.dns, &tun_name) {
             Ok(()) => println!("  DNS 接管: {}", profile.dns.join(", ")),
-            Err(e) => println!("  ⚠ DNS 接管失败（查询可能泄露给 ISP）: {e}"),
+            Err(e) => {
+                if let Some(ov) = overlay.as_mut() {
+                    ov.teardown();
+                }
+                remove_tunnel_routes(&vps_ip, &vpn_net);
+                return Err(e.context("DNS 接管失败，已撤销隧道路由"));
+            }
         }
     }
 
     // ── 4. 启动隧道 ──
     println!("[4/4] 启动加密隧道...");
-    let tunnel = match NativeTunnel::start_with_framing(
-        tun,
-        client_priv,
-        server_pub,
-        server_addr,
-        25,
-        framing,
-    ) {
+    let started = NativeTunnel::start_with_socket(tun, client_priv, server_pub, bridge_socket, 25);
+    let tunnel = match started {
         Ok(t) => t,
         Err(e) => {
             // 隧道起不来时必须撤掉路由和 DNS，否则流量进黑洞
@@ -1694,6 +1494,11 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     loop {
         tokio::select! {
             _ = watchdog.tick() => {
+                if bridge.failed() {
+                    tracing::warn!("[恢复] WSS 桥接任务已结束，完整重连");
+                    exit = recovery::SessionExit::RetryFailed;
+                    break;
+                }
                 if let Some(reason) = recovery::session_exit(retrying,
                     tunnel.stats().snapshot().1 > 0, tunnel.uptime()) {
                     tracing::warn!(retrying, retry_confirmed, "[恢复] 达到重连条件，完整断开本轮连接");
@@ -1717,6 +1522,7 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
                     // 因为包没有可用的出口
                     tracing::info!(old_gateway = %old, new_gateway = %new, "[网络] 已修复 VPS 直连路由");
                     tunnel.notify_network_changed();
+                    bridge.reconnect();
                 }
                 if retrying && !retry_confirmed && tunnel.stats().snapshot().1 > 0
                     && tunnel.uptime() >= recovery::RETRY_STABLE_FOR && tunnel.stats().is_session_alive() {
@@ -2040,21 +1846,10 @@ fn wait_for_daemon_exit(pid: u32, attempts: usize) -> Result<bool> {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 async fn cmd_profile(args: &[String]) -> Result<()> {
-    if args.get(2).is_some_and(|action| action == "import") {
-        let [path] = &args[3..] else {
-            anyhow::bail!("用法: miaovps profile import <device.conf>");
-        };
-        anyhow::ensure!(!path.starts_with("--"), "请指定要导入的 AWG 配置文件");
-        return awg::import(std::path::Path::new(path)).await;
-    }
-    let wireguard = uses_wireguard(args);
-    let args = without_wg(args);
     match args.get(2).map(|s| s.as_str()) {
-        Some("init") if wireguard => cmd_profile_init(&args),
-        Some("show") => cmd_profile_show(wireguard),
-        _ => anyhow::bail!(
-            "用法: miaovps profile import <device.conf> | profile show [--wg] | profile --wg init <ip:port> <client-priv> <server-pub> [client-ip] [peer-ip]"
-        ),
+        Some("init") => cmd_profile_init(args),
+        Some("show") => cmd_profile_show(),
+        _ => anyhow::bail!("用法: miaovps profile show | profile init <ip:port> <client-priv> <server-pub> [client-ip] [peer-ip]"),
     }
 }
 
@@ -2062,7 +1857,7 @@ fn cmd_profile_init(args: &[String]) -> Result<()> {
     // args: [bin, "profile", "init", endpoint, client_priv, server_pub, client_ip?, peer_ip?]
     if args.len() < 6 {
         anyhow::bail!(
-            "用法: miaovps profile --wg init <ip:port> <client-priv> <server-pub> [client-ip] [peer-ip]"
+            "用法: miaovps profile init <ip:port> <client-priv> <server-pub> [client-ip] [peer-ip]"
         );
     }
 
@@ -2095,21 +1890,15 @@ fn cmd_profile_init(args: &[String]) -> Result<()> {
         "    sudo wg set wg0 peer {} allowed-ips {}/32",
         client_public_key, profile.client_ip
     );
-    println!("  然后: sudo miaovps connect --wg");
+    println!("  然后: sudo miaovps connect");
 
     Ok(())
 }
 
-fn cmd_profile_show(wireguard: bool) -> Result<()> {
+fn cmd_profile_show() -> Result<()> {
     let dir = data_dir();
-    let (profile, path) = if wireguard {
-        (
-            ConnectionProfile::load(&dir)?,
-            ConnectionProfile::path(&dir),
-        )
-    } else {
-        (awg::load(&dir)?.0, dir.join(awg::PROFILE_FILE))
-    };
+    let profile = ConnectionProfile::load(&dir)?;
+    let path = ConnectionProfile::path(&dir);
     println!("连接配置 ({})", path.display());
     println!("  服务器:     {}", profile.server_endpoint);
     println!("  服务器公钥: {}", profile.server_public_key);
@@ -2246,13 +2035,11 @@ impl FullTunnelOverlay {
 
         // DNS 备份要重新抓取 —— 回落期间用户可能换了网络，
         // 沿用旧备份会在下次还原时写回错误的 DNS
-        self.dns_backup = match dns::DnsBackup::capture(&self.data_dir, &self.tun_name) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                println!("    ⚠ 无法备份 DNS，跳过 DNS 接管: {e}");
-                None
-            }
-        };
+        anyhow::ensure!(!self.dns_servers.is_empty(), "Full Tunnel 缺少 DNS 配置");
+        self.dns_backup = Some(
+            dns::DnsBackup::capture(&self.data_dir, &self.tun_name)
+                .context("无法备份 DNS，保持直连")?,
+        );
 
         self.enable_ipv6_leak_protection()?;
 
@@ -2265,10 +2052,17 @@ impl FullTunnelOverlay {
             return Err(e);
         }
 
-        if self.dns_backup.is_some() && !self.dns_servers.is_empty() {
-            if let Err(e) = dns::apply(&self.dns_servers, &self.tun_name) {
-                println!("    ⚠ DNS 接管失败（查询可能泄露给 ISP）: {e}");
+        if let Err(e) = dns::apply(&self.dns_servers, &self.tun_name) {
+            if let Some(backup) = &self.dns_backup {
+                if let Err(restore_error) = backup.restore(&self.data_dir) {
+                    eprintln!("    ⚠ DNS 还原失败: {restore_error}");
+                }
             }
+            for dest in Self::GLOBAL_ROUTES {
+                delete_route(dest);
+            }
+            self.disable_ipv6_leak_protection();
+            return Err(e.context("DNS 接管失败，保持直连"));
         }
 
         self.engaged = true;
@@ -2422,27 +2216,47 @@ impl VpsRouteGuard {
     /// 返回 `Some((旧网关, 新网关))` 表示做了重建。
     fn reconcile(&mut self) -> Option<(String, String)> {
         let current = net::default_gateway().ok()?;
+        self.reconcile_with(
+            current,
+            |dest| {
+                delete_route(dest);
+            },
+            |dest, gateway| RouteSpec::gateway(dest.into(), gateway).add(),
+        )
+    }
+
+    fn reconcile_with(
+        &mut self,
+        current: String,
+        mut delete: impl FnMut(&str),
+        mut add: impl FnMut(&str, &str) -> Result<()>,
+    ) -> Option<(String, String)> {
         if current == self.pinned_gw {
             return None;
         }
-
-        let old = std::mem::replace(&mut self.pinned_gw, current.clone());
+        let old = self.pinned_gw.clone();
         let dest = format!("{}/32", self.vps_ip);
 
         // 先删旧的，否则 add 会因 "File exists" 静默保留错误的下一跳
-        delete_route(&dest);
+        delete(&dest);
 
-        match RouteSpec::gateway(dest.clone(), &current).add() {
-            Ok(()) => Some((old, current)),
+        match add(&dest, &current) {
+            Ok(()) => {
+                self.pinned_gw = current.clone();
+                Some((old, current))
+            }
             Err(e) => {
                 eprintln!("  ⚠ VPS 直连路由重建失败: {e}");
+                if let Err(restore) = add(&dest, &old) {
+                    eprintln!("  ⚠ VPS 原直连路由恢复失败: {restore}");
+                }
                 None
             }
         }
     }
 }
 
-/// Gateway and netmask identify the route owned by this tunnel, including AWG /30.
+/// Gateway and netmask identify the route owned by this tunnel.
 fn vpn_network_cidr(peer_ip: &str, netmask: &str) -> Result<String> {
     let ip: std::net::Ipv4Addr = peer_ip.parse().context("无效 VPN 网关 IP")?;
     let mask = u32::from(
@@ -2554,6 +2368,35 @@ mod tests {
         assert_eq!(connect_port_arg(&args).unwrap(), Some(443));
     }
 
+    #[tokio::test]
+    async fn wss_rejects_missing_identity_port_override_and_skipped_validation() {
+        for args in [
+            argv(&["miaovps", "connect", "--wss"]),
+            argv(&[
+                "miaovps", "connect", "server", "--device", "device", "--wss", "--port", "443",
+            ]),
+            argv(&[
+                "miaovps",
+                "connect",
+                "server",
+                "--device",
+                "device",
+                "--wss",
+                "--skip-validate",
+            ]),
+        ] {
+            assert!(cmd_connect_once(&args, false).await.is_err());
+        }
+        let valid = argv(&[
+            "miaovps", "connect", "server", "--device", "device", "--wss", "--full",
+        ]);
+        assert_eq!(
+            connect_target_args(&valid).unwrap(),
+            (Some("server".into()), Some("device".into()))
+        );
+        assert_eq!(connect_port_arg(&valid).unwrap(), None);
+    }
+
     #[test]
     fn gateway_from_cidr_uses_first_host() {
         assert_eq!(gateway_from_cidr("10.66.66.0/24").unwrap(), "10.66.66.1");
@@ -2584,13 +2427,12 @@ mod tests {
     }
 
     #[test]
-    fn awg_is_default_and_wg_is_an_explicit_override() {
-        assert!(!uses_wireguard(&argv(&["miaovps", "connect", "--full"])));
+    fn wireguard_connect_arguments_are_parsed() {
         let wg = argv(&[
-            "miaovps", "connect", "node", "--device", "dev", "--wg", "--port", "12518",
+            "miaovps", "connect", "node", "--device", "dev", "--port", "12518",
         ]);
-        assert!(uses_wireguard(&wg));
         assert_eq!(connect_port_arg(&wg).unwrap(), Some(12518));
+        assert!(connect_port_arg(&argv(&["miaovps", "connect", "--wg"])).is_err());
         assert_eq!(
             connect_target_args(&wg).unwrap(),
             (Some("node".into()), Some("dev".into()))
@@ -2616,7 +2458,7 @@ mod tests {
     #[test]
     fn recognizes_only_miaovps_connect_daemons() {
         assert!(is_miaovps_daemon_command(
-            "/Users/kerye/.cargo/bin/miaovps connect --full --daemon"
+            "/Users/example/.cargo/bin/miaovps connect --full --daemon"
         ));
         assert!(is_miaovps_daemon_command(
             "/Applications/MiaoVPS.app/Contents/MacOS/miaovps connect --daemon"
@@ -2671,6 +2513,14 @@ mod tests {
     }
 
     #[test]
+    fn overlay_does_not_reengage_without_dns() {
+        let mut ov = test_overlay();
+        ov.engaged = false;
+        assert!(ov.engage().is_err());
+        assert!(!ov.is_engaged());
+    }
+
+    #[test]
     fn overlay_teardown_from_disengaged_state_does_not_restore_dns() {
         let mut ov = test_overlay();
         ov.disengage();
@@ -2709,17 +2559,35 @@ mod tests {
     }
 
     #[test]
+    fn route_guard_retries_failed_gateway_change_and_restores_previous_route() {
+        let mut guard = VpsRouteGuard::new("203.0.113.1".into(), "192.0.2.1".into());
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let result = guard.reconcile_with(
+            "192.0.2.2".into(),
+            |_| {},
+            |_, gw| {
+                attempts.borrow_mut().push(gw.to_string());
+                if gw == "192.0.2.2" {
+                    anyhow::bail!("failed");
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_none());
+        assert_eq!(guard.pinned_gw, "192.0.2.1");
+        assert_eq!(&*attempts.borrow(), &["192.0.2.2", "192.0.2.1"]);
+        assert!(guard
+            .reconcile_with("192.0.2.2".into(), |_| {}, |_, _| Ok(()))
+            .is_some());
+        assert_eq!(guard.pinned_gw, "192.0.2.2");
+    }
+
+    #[test]
     fn route_guard_detects_stale_gateway() {
-        // 构造一个不可能是当前网关的值，reconcile 应检测到差异。
-        // 使用 TEST-NET-3 (RFC 5737) 保证不会误撞真实网关。
         let mut guard = VpsRouteGuard::new("203.0.113.1".into(), "203.0.113.254".into());
-        if net::default_gateway().is_err() {
-            return; // 无网络时跳过
-        }
-        // 会尝试重建路由；非 root 下 route add 失败返回 None，
-        // 但 pinned_gw 必须已更新 —— 否则每 5s 都会重试同一个失效网关
-        let _ = guard.reconcile();
-        assert_ne!(guard.pinned_gw, "203.0.113.254", "检测到变化后必须更新记录");
+        let result = guard.reconcile_with("192.0.2.1".into(), |_| {}, |_, _| Ok(()));
+        assert!(result.is_some());
+        assert_eq!(guard.pinned_gw, "192.0.2.1");
     }
 
     #[test]

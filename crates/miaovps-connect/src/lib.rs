@@ -12,13 +12,13 @@
 //!     → Disconnecting
 //!     → Disconnected
 
-pub mod awg;
 pub mod error;
 pub mod native;
 pub mod state;
 pub mod tun;
 pub mod tunnel;
 pub mod validator;
+mod wireguard;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
