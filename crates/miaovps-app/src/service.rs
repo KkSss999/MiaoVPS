@@ -21,6 +21,17 @@ pub struct AppService {
     pub cred_dir: PathBuf,
 }
 
+pub struct DeploymentLock(std::fs::File);
+
+impl Drop for DeploymentLock {
+    fn drop(&mut self) {
+        // 子进程可能暂时继承文件描述符；显式解锁不依赖其何时 exec。
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "释放部署锁失败");
+        }
+    }
+}
+
 impl AppService {
     pub fn new(db: Database, cred_dir: PathBuf) -> Self {
         Self { db, cred_dir }
@@ -108,7 +119,7 @@ impl AppService {
         Ok(report)
     }
 
-    pub fn deployment_lock(&self) -> Result<std::fs::File, ServiceError> {
+    pub fn deployment_lock(&self) -> Result<DeploymentLock, ServiceError> {
         let other = |e| ServiceError::other(format!("无法获取部署锁: {e}"));
         let path = self.cred_dir.join(".deployment.lock");
         let mut options = std::fs::OpenOptions::new();
@@ -147,7 +158,7 @@ impl AppService {
         }
         file.try_lock()
             .map_err(|e| ServiceError::other(format!("已有部署或换口进行中，或无法锁定: {e}")))?;
-        Ok(file)
+        Ok(DeploymentLock(file))
     }
 
     /// Tauri IPC: #[tauri::command] async fn deploy_server(...)
@@ -505,9 +516,11 @@ mod tests {
         let svc = AppService::new(Database::open_in_memory().await.unwrap(), dir.clone());
         let lock = svc.deployment_lock().unwrap();
         assert!(svc.deployment_lock().is_err());
+        let inherited = lock.0.try_clone().unwrap();
         drop(lock);
         let again = svc.deployment_lock();
         assert!(again.is_ok(), "{:?}", again.err());
+        drop(inherited);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
