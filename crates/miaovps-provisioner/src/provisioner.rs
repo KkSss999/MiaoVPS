@@ -1068,7 +1068,8 @@ mod tests {
 
     #[test]
     fn wss_deployment_is_transactional() {
-        assert!(std::process::Command::new("bash")
+        assert!(std::process::Command::new("/bin/bash")
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../scripts/test-wss-deployment.sh"

@@ -28,9 +28,10 @@ write_bundle() {
 }
 
 finish_revoke() {
-    local txn=$1 saved device digest target quarantine
+    local txn=$1 saved device digest target quarantine line
+    local -a fields=()
     [[ -f $revoking && ! -L $revoking ]] || return 0
-    mapfile -t fields < "$revoking"
+    while IFS= read -r line; do fields[${#fields[@]}]=$line; done < "$revoking"
     [[ ${#fields[@]} == 3 ]] || return 1
     saved=${fields[0]} device=${fields[1]} digest=${fields[2]}
     [[ $saved == "$txn" ]] || return 0
@@ -50,9 +51,10 @@ finish_revoke() {
 }
 
 rollback() {
-    local txn=$1 saved_txn kind device added digest binary_digest unit_digest
+    local txn=$1 saved_txn kind device added digest binary_digest unit_digest line
+    local -a fields=()
     [[ -f $pending && ! -L $pending ]] || return 0
-    mapfile -t fields < "$pending"
+    while IFS= read -r line; do fields[${#fields[@]}]=$line; done < "$pending"
     [[ ${#fields[@]} == 7 ]] || return 1
     saved_txn=${fields[0]} kind=${fields[1]} device=${fields[2]} added=${fields[3]} digest=${fields[4]} binary_digest=${fields[5]} unit_digest=${fields[6]}
     [[ $saved_txn == "$txn" ]] || return 0
