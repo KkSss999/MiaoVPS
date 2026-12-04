@@ -20,10 +20,14 @@
 //!   resolved 自动丢弃配置，因此备份里只需记住接口名）；没有 resolved
 //!   且 `/etc/resolv.conf` 是普通文件时，才改写它并整份备份。
 //!   两者都不成立就拒绝接管 —— 改了却无法还原比 DNS 泄露更糟。
+//! - **Windows**：改默认路由所在网卡的 DNS（`Set-DnsClientServerAddress`）。
+//!   查询目标改成隧道内的解析器后，这些查询按路由走进隧道；不改就仍然
+//!   发给路由器，明文泄露给 ISP。
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 /// DNS 原始状态备份
@@ -343,7 +347,141 @@ mod platform {
     }
 }
 
+#[cfg(windows)]
+mod platform {
+    use super::{DnsBackup, Path, Result};
+    use crate::net::{powershell, ps_quote};
+
+    /// 默认路由所在网卡的接口索引 —— Windows 的 DNS 配置按接口寻址
+    fn active_interface() -> Result<String> {
+        crate::net::default_interface()
+    }
+
+    /// `-ServerAddresses @('a','b')` 的参数部分
+    fn server_list(servers: &[String]) -> Result<String> {
+        for server in servers {
+            server.parse::<std::net::Ipv4Addr>()?;
+        }
+        Ok(servers
+            .iter()
+            .map(|server| format!("'{}'", ps_quote(server)))
+            .collect::<Vec<_>>()
+            .join(","))
+    }
+
+    pub fn capture(data_dir: &Path, _tun_name: &str) -> Result<DnsBackup> {
+        let service = active_interface()?;
+        let script = format!("$ErrorActionPreference='Stop'; $a=Get-NetAdapter -InterfaceIndex {service}; $g=$a.InterfaceGuid.ToString(); $k=Get-Item -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\'+$g); $v=$k.GetValue('NameServer'); Write-Output $g; if ($v) {{ Write-Output 'static'; Write-Output $v }} else {{ Write-Output 'dhcp' }}");
+        let output = powershell(&script)?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "无法读取 DNS 设置: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut lines = text.lines().map(str::trim);
+        let guid = lines
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("缺少网卡标识"))?;
+        let guid = uuid::Uuid::parse_str(guid.trim_matches(['{', '}']))?;
+        let mode = lines
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("缺少 DNS 配置类型"))?;
+        anyhow::ensure!(matches!(mode, "dhcp" | "static"), "DNS 配置类型无效");
+        let servers: Vec<String> = lines
+            .flat_map(|line| line.split([',', ' ']))
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        server_list(&servers)?;
+        anyhow::ensure!(mode != "static" || !servers.is_empty(), "静态 DNS 备份为空");
+
+        let backup = DnsBackup {
+            service,
+            servers,
+            raw: Some(format!("{mode}|{guid}")),
+        };
+        backup.persist(data_dir)?;
+        Ok(backup)
+    }
+
+    pub fn restore(backup: &DnsBackup, data_dir: &Path) -> Result<()> {
+        let index: u32 = backup.service.parse()?;
+        let (mode, guid) = backup
+            .raw
+            .as_deref()
+            .and_then(|s| s.split_once('|'))
+            .ok_or_else(|| anyhow::anyhow!("DNS 备份缺少网卡标识"))?;
+        let guid = uuid::Uuid::parse_str(guid)?;
+        anyhow::ensure!(matches!(mode, "dhcp" | "static"), "DNS 备份类型无效");
+        let guard = format!("$ErrorActionPreference='Stop'; if ([guid](Get-NetAdapter -InterfaceIndex {index}).InterfaceGuid -ne [guid]'{guid}') {{ throw '网卡标识已变化' }}; ");
+        let script = if mode == "dhcp" {
+            format!(
+                "{guard}Set-DnsClientServerAddress -InterfaceIndex {index} -ResetServerAddresses"
+            )
+        } else {
+            anyhow::ensure!(!backup.servers.is_empty(), "静态 DNS 备份为空");
+            format!(
+                "{guard}Set-DnsClientServerAddress -InterfaceIndex {index} -ServerAddresses @({})",
+                server_list(&backup.servers)?
+            )
+        };
+        let output = powershell(&script)?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "DNS 还原失败: {}\n手动修复: 网卡 {} 的 DNS 应改回 [{}]",
+                String::from_utf8_lossy(&output.stderr).trim(),
+                backup.service,
+                backup.servers.join(", ")
+            );
+        }
+
+        let _ = std::fs::remove_file(DnsBackup::path(data_dir));
+        Ok(())
+    }
+
+    pub fn apply(servers: &[String], tun_name: &str, data_dir: &Path) -> Result<()> {
+        anyhow::ensure!(tun_name == "MiaoVPS", "VPN 网卡名称无效");
+        let backup = DnsBackup::load(data_dir).ok_or_else(|| anyhow::anyhow!("DNS 备份不存在"))?;
+        let interface: u32 = backup.service.parse()?;
+        anyhow::ensure!(
+            active_interface()?.parse::<u32>()? == interface,
+            "网络接口已变化，请重试"
+        );
+        let (_, guid) = backup
+            .raw
+            .as_deref()
+            .and_then(|s| s.split_once('|'))
+            .ok_or_else(|| anyhow::anyhow!("DNS 备份缺少网卡标识"))?;
+        let guid = uuid::Uuid::parse_str(guid)?;
+        let script = format!(
+            "$ErrorActionPreference='Stop'; if ([guid](Get-NetAdapter -InterfaceIndex {interface}).InterfaceGuid -ne [guid]'{guid}') {{ throw '网卡标识已变化' }}; Set-NetIPInterface -InterfaceAlias 'MiaoVPS' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 1; Set-DnsClientServerAddress -InterfaceAlias 'MiaoVPS' -ServerAddresses @({servers}); Set-DnsClientServerAddress -InterfaceIndex {interface} -ServerAddresses @({servers})",
+            servers = server_list(servers)?
+        );
+        let output = powershell(&script)?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "DNS 设置失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn describe(backup: &DnsBackup) -> String {
+        if backup.servers.is_empty() {
+            format!("接口 {} (DHCP 自动)", backup.service)
+        } else {
+            format!("接口 {} ({})", backup.service, backup.servers.join(", "))
+        }
+    }
+}
+
 /// 从 resolv.conf 内容里取出 nameserver 列表
+///
+/// 只有 Linux 的 resolv.conf 路径和测试用它
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_nameservers(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
@@ -375,11 +513,19 @@ impl DnsBackup {
 }
 
 /// 把 DNS 指向隧道内解析器
-pub fn apply(servers: &[String], tun_name: &str) -> Result<()> {
+pub fn apply(servers: &[String], tun_name: &str, data_dir: &Path) -> Result<()> {
     if servers.is_empty() {
         anyhow::bail!("未配置 DNS 服务器，无法接管");
     }
-    platform::apply(servers, tun_name)
+    #[cfg(windows)]
+    {
+        platform::apply(servers, tun_name, data_dir)
+    }
+    #[cfg(unix)]
+    {
+        let _ = data_dir;
+        platform::apply(servers, tun_name)
+    }
 }
 
 /// 崩溃恢复：若存在备份则还原
@@ -435,7 +581,7 @@ mod tests {
 
     #[test]
     fn apply_rejects_empty_server_list() {
-        assert!(apply(&[], "tun0").is_err());
+        assert!(apply(&[], "tun0", std::path::Path::new(".")).is_err());
     }
 
     #[cfg(target_os = "macos")]

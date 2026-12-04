@@ -78,6 +78,7 @@ struct RollingLog {
     size: u64,
     limit: u64,
 }
+#[cfg(unix)]
 pub(crate) fn open_private(path: &Path) -> io::Result<File> {
     use std::os::{
         fd::AsRawFd,
@@ -103,6 +104,34 @@ pub(crate) fn open_private(path: &Path) -> io::Result<File> {
         && unsafe { libc::fchown(file.as_raw_fd(), owner.uid(), owner.gid()) } != 0
     {
         return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_private(path: &Path) -> io::Result<File> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || info.nNumberOfLinks != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a private log file",
+        ));
     }
     Ok(file)
 }
@@ -154,7 +183,6 @@ mod tests {
     use super::*;
     #[test]
     fn logs_append_across_restarts_and_rotate_with_private_permissions() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("miaovps-log-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join(DEV_LOG);
@@ -171,15 +199,20 @@ mod tests {
         for n in 1..=BACKUPS {
             let backup = log.backup(n);
             assert!(std::fs::metadata(&backup).unwrap().len() <= 8);
-            assert_eq!(
-                std::fs::metadata(backup).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
         }
         assert!(!log.backup(BACKUPS + 1).exists());
         drop(log);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(unix)]
     #[test]
     fn rejects_symlinks_and_hardlinks_before_changing_permissions() {
         use std::os::unix::fs::{symlink, PermissionsExt};
@@ -198,6 +231,20 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o640
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_hardlinked_log() {
+        let dir = std::env::temp_dir().join(format!("miaovps-log-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("other");
+        let path = dir.join(DEV_LOG);
+        std::fs::write(&target, b"untouched").unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(open_private(&path).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

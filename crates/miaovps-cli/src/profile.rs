@@ -14,6 +14,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::{
     fs::{MetadataExt, OpenOptionsExt},
     io::AsRawFd,
@@ -33,6 +34,7 @@ impl Drop for StagedPrivate {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn stage_private(path: &Path, bytes: &[u8]) -> Result<StagedPrivate> {
     let parent = path
         .parent()
@@ -51,6 +53,23 @@ pub(crate) fn stage_private(path: &Path, bytes: &[u8]) -> Result<StagedPrivate> 
     {
         return Err(std::io::Error::last_os_error().into());
     }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(staged)
+}
+
+#[cfg(windows)]
+pub(crate) fn stage_private(path: &Path, bytes: &[u8]) -> Result<StagedPrivate> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = parent.join(format!(".miaovps-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let staged = StagedPrivate(temp);
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(staged)
@@ -102,16 +121,25 @@ impl ConnectionProfile {
     /// 从磁盘加载
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = Self::path(data_dir);
-        let raw = std::fs::read_to_string(&path).with_context(|| {
+        let raw = std::fs::read(&path).with_context(|| {
             format!(
                 "未找到连接配置 {}\n\
                  先运行: miaovps profile init <server-ip:port> <客户端私钥> <服务器公钥>",
                 path.display()
             )
         })?;
-        let profile: Self = serde_json::from_str(&raw)
+        #[cfg(windows)]
+        let (raw, legacy) = match miaovps_app::secure_storage::unprotect(&raw) {
+            Ok(bytes) => (bytes, false),
+            Err(_) => (raw, true),
+        };
+        let profile: Self = serde_json::from_slice(&raw)
             .with_context(|| format!("配置文件格式错误: {}", path.display()))?;
         profile.validate()?;
+        #[cfg(windows)]
+        if legacy {
+            profile.save(data_dir).context("无法安全迁移原有连接配置")?;
+        }
         Ok(profile)
     }
 
@@ -125,7 +153,10 @@ impl ConnectionProfile {
 
     pub(crate) fn stage(&self, data_dir: &Path) -> Result<StagedPrivate> {
         self.validate()?;
-        stage_private(&Self::path(data_dir), &serde_json::to_vec_pretty(self)?)
+        let raw = serde_json::to_vec_pretty(self)?;
+        #[cfg(windows)]
+        let raw = miaovps_app::secure_storage::protect(&raw)?;
+        stage_private(&Self::path(data_dir), &raw)
     }
 
     /// 校验字段可用性 — 早失败，避免带着坏配置去创建 TUN

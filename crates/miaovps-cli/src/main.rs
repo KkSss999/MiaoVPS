@@ -33,6 +33,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+#[cfg(windows)]
+static DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// 数据目录 — 数据库和连接配置的存放位置
 ///
 /// 解析顺序：
@@ -43,6 +46,10 @@ use std::time::Duration;
 /// 但为了确定性，显式优先用 `SUDO_USER` 反查真实用户目录 —
 /// 否则 `connect` (root) 会读不到用户态 `profile init` 写的配置。
 fn data_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = DATA_DIR_OVERRIDE.get() {
+        return path.clone();
+    }
     let dir = if let Some(custom) = std::env::var_os("MIAOVPS_DATA_DIR") {
         PathBuf::from(custom)
     } else {
@@ -58,24 +65,58 @@ const USER_HOME_ROOT: &str = "/Users";
 #[cfg(target_os = "linux")]
 const USER_HOME_ROOT: &str = "/home";
 
+/// 没权限时给用户的提示 —— 提权方式跟平台绑定
+#[cfg(unix)]
+const ELEVATION_HINT: &str = "请使用: sudo miaovps connect";
+#[cfg(unix)]
+const DISCONNECT_HINT: &str = "请使用: sudo miaovps disconnect";
+#[cfg(windows)]
+const DISCONNECT_HINT: &str = "请以管理员身份运行: miaovps disconnect";
+
 /// 真实用户的 home — sudo 下解析为调用者而非 root
 fn real_home() -> PathBuf {
-    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        if !sudo_user.is_empty() && sudo_user != "root" {
-            let candidate = PathBuf::from(USER_HOME_ROOT).join(&sudo_user);
-            if candidate.is_dir() {
-                return candidate;
+    #[cfg(unix)]
+    {
+        if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+            if !sudo_user.is_empty() && sudo_user != "root" {
+                let candidate = PathBuf::from(USER_HOME_ROOT).join(&sudo_user);
+                if candidate.is_dir() {
+                    return candidate;
+                }
             }
         }
     }
+    // Windows 提权后仍是同一个用户，USERPROFILE 就是真实 home
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    #[allow(unused_mut)]
+    let mut args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|arg| arg == "--data-dir") {
+        let path = args
+            .get(2)
+            .map(PathBuf::from)
+            .context("--data-dir 需要绝对路径")?;
+        anyhow::ensure!(
+            path.is_absolute() && path.is_dir(),
+            "--data-dir 必须是已存在的绝对目录"
+        );
+        DATA_DIR_OVERRIDE
+            .set(path)
+            .map_err(|_| anyhow::anyhow!("数据目录已设置"))?;
+        args.drain(1..3);
+    }
+    #[cfg(windows)]
+    if args.get(1).is_some_and(|arg| arg == "--foreground-child") {
+        args.remove(1);
+        std::env::set_var(DAEMON_MARKER, "1");
+    }
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
     // Only the actual tunnel process owns the diagnostic file, not elevation/daemon launchers.
     let dev = cmd == "connect"
@@ -139,8 +180,14 @@ fn print_help() {
     println!("  validate [<ip:port> <client-priv> <server-pub>] 验证连接（不切路由）");
     println!("  profile init <ip:port> <client-priv> <server-pub> [client-ip] [peer-ip]");
     println!("  profile show                          查看当前配置");
+    #[cfg(not(windows))]
     println!("  connect [server-id] [--device <device-id>] [--full] [--daemon] [--dev]");
+    #[cfg(not(windows))]
     println!("  --daemon 后台运行；--dev 追加详细日志");
+    #[cfg(windows)]
+    println!("  connect [server-id] [--device <device-id>] [--full] [--bg] [--dev]");
+    #[cfg(windows)]
+    println!("  --bg 在 Windows 上后台运行；默认前台运行，按 Ctrl+C 断开");
     println!("  Full Tunnel 会阻止公网 IPv6，避免未受保护的 IPv6 直连");
     println!("  wss deploy <server-id> <device-id> [linux-relay] 自动部署并验证中继");
     println!("  wss client <server-id> <device-id>              启动本地中继桥接");
@@ -617,6 +664,10 @@ async fn device_profile(
 /// `sudo miaovps connect <server> --device ...` 会让当前进程一开始就
 /// 处于 root 身份，无法读取桌面用户的 Keychain。通过一个只做 profile
 /// 准备的内部子命令回到 SUDO_USER，完成后仍由当前 root 进程建立隧道。
+///
+/// Windows 没有这个分层：UAC 提权后还是同一个用户的凭据库，
+/// 提权前就把 profile 准备好了。
+#[cfg(unix)]
 fn prepare_selected_profile_as_user(
     server_prefix: &str,
     device_prefix: Option<&str>,
@@ -666,6 +717,7 @@ fn gateway_from_cidr(cidr: &str) -> Result<String> {
     Ok(std::net::Ipv4Addr::from((u32::from(ip) & mask) + 1).to_string())
 }
 
+#[cfg(unix)]
 fn spawn_elevated(args: &[String]) -> Result<()> {
     let exe = std::env::current_exe().context("无法获取自身路径")?;
     let status = Command::new("sudo")
@@ -678,6 +730,122 @@ fn spawn_elevated(args: &[String]) -> Result<()> {
         anyhow::bail!("sudo 连接进程退出，状态码 {:?}", status.code());
     }
     Ok(())
+}
+
+/// Windows 用 UAC 提权：`Start-Process -Verb RunAs` 弹提升框。
+///
+/// 数据目录通过环境变量传给子进程 —— 提权后的进程环境完全继承。
+#[cfg(windows)]
+fn spawn_elevated(args: &[String], foreground: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().context("无法获取自身路径")?;
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let mut forwarded = vec![
+        "--data-dir".to_string(),
+        data_dir().canonicalize()?.to_string_lossy().to_string(),
+    ];
+    if foreground {
+        forwarded.push("--foreground-child".to_string());
+    }
+    forwarded.extend_from_slice(&args[1..]);
+    if foreground {
+        forwarded.push("--daemon".to_string());
+    }
+    let arguments = forwarded
+        .iter()
+        .map(|arg| quote(&miaovps_app::tunnel_ctl::windows_quote_argument(arg)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $env:MIAOVPS_DATA_DIR={};\n\
+         try {{ $p = Start-Process -Verb RunAs -WindowStyle Hidden -Wait -PassThru -FilePath {} \
+         -ArgumentList @({arguments}) }} catch {{ if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }}; throw }};\n\
+         exit $p.ExitCode",
+        quote(&data_dir().to_string_lossy()),
+        quote(&exe.to_string_lossy())
+    );
+    let status = Command::new(miaovps_app::secure_storage::system_program(
+        "WindowsPowerShell\\v1.0\\powershell.exe",
+    )?)
+    .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+    .status()
+    .context("无法通过 UAC 启动连接")?;
+    match status.code() {
+        Some(0) => Ok(()),
+        // 1223 = ERROR_CANCELLED：用户关掉了 UAC 框，不是故障
+        Some(1223) => anyhow::bail!("已取消管理员授权"),
+        code => anyhow::bail!("UAC 提权后的连接进程退出，状态码 {code:?}"),
+    }
+}
+
+/// 非提权终端保留前台交互；提权进程自己执行隧道和清理。
+#[cfg(windows)]
+async fn run_elevated_foreground(args: &[String]) -> Result<()> {
+    let args = args.to_vec();
+    let dir = data_dir();
+    let started = miaovps_app::tunnel::now_secs();
+    let process = tokio::task::spawn_blocking(move || spawn_elevated(&args, true));
+    watch_elevated_foreground(&dir, started, process, tokio::signal::ctrl_c()).await
+}
+
+#[cfg(windows)]
+async fn watch_elevated_foreground(
+    dir: &std::path::Path,
+    started: i64,
+    mut process: tokio::task::JoinHandle<Result<()>>,
+    signal: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<()> {
+    tokio::pin!(signal);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut last_status = None;
+    let mut last_update = std::time::Instant::now();
+    let mut stopping = false;
+    println!("正在请求管理员授权并建立连接，按 Ctrl+C 断开…");
+    loop {
+        tokio::select! {
+            result = &mut process => {
+                if stopping {
+                    TunnelState::clear_stop_request(dir);
+                }
+                result.context("无法等待提权进程")??;
+                println!("✅ 已断开");
+                return Ok(());
+            }
+            received = &mut signal, if !stopping => {
+                received.context("无法监听 Ctrl+C")?;
+                stopping = true;
+                println!("\n正在断开并恢复网络，请稍候…");
+            }
+            _ = tick.tick() => {
+                if stopping {
+                    // 启动阶段会清除旧请求，因此在提权进程退出前持续请求停止。
+                    TunnelState::request_stop(dir).context("无法请求隧道停止")?;
+                    continue;
+                }
+                let state = std::fs::read(TunnelState::path(dir))
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<TunnelState>(&raw).ok())
+                    .filter(|state| state.pid != 0 && state.updated_at >= started);
+                if let Some(state) = state {
+                    if last_status != Some(state.status) || last_update.elapsed() >= Duration::from_secs(30) {
+                        let label = match state.status {
+                            TunnelStatus::Connecting => "正在建立连接",
+                            TunnelStatus::Connected => "已连接",
+                            TunnelStatus::Reconnecting => "正在重连",
+                            TunnelStatus::FallbackDirect => "连接中断，已恢复直连",
+                            TunnelStatus::Disconnected => "已断开",
+                            TunnelStatus::Stale => "状态异常",
+                            TunnelStatus::External => "外部连接",
+                        };
+                        println!("  {label} · ↑{} ↓{} · 按 Ctrl+C 断开", human_bytes(state.tx_bytes), human_bytes(state.rx_bytes));
+                        last_status = Some(state.status);
+                        last_update = std::time::Instant::now();
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -905,15 +1073,25 @@ fn spawn_daemon(args: &[String]) -> Result<()> {
         .with_context(|| format!("无法打开日志 {}", log_path.display()))?;
     let log_err = log.try_clone()?;
 
-    let child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(&args[1..]) // 保留 connect 及其后所有 flag（含 --daemon）
         .env(DAEMON_MARKER, "1")
         .env("MIAOVPS_DATA_DIR", data_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .context("无法派生隧道进程")?;
+        .stderr(Stdio::from(log_err));
+
+    // Windows 要显式脱离控制台，否则关掉终端窗口会连带杀掉隧道进程
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let child = command.spawn().context("无法派生隧道进程")?;
 
     println!("✓ 隧道进程已启动 (pid {})", child.id());
     println!("  日志: {}", log_path.display());
@@ -954,14 +1132,45 @@ fn publish_state(
     }
 }
 
+/// 等待进程级停止信号
+///
+/// Unix 的 daemon 没有终端，Ctrl+C 收不到 —— 必须听 SIGTERM 才能被
+/// `disconnect` 停掉。Windows 没有信号，后台 daemon 靠状态文件里的
+/// 停止请求退出，所以这里只保留一个永不完成的 future；
+/// Ctrl+C 仍由主分支单独处理。
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("无法注册 SIGTERM 处理")?;
+        sigterm.recv().await;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
 /// Own the entire lifecycle: a restart is requested only after the old session
 /// has joined its threads and restored its routes/DNS.
 async fn cmd_connect(args: &[String]) -> Result<()> {
     let mut args = args.to_vec();
+    #[cfg(windows)]
+    normalize_windows_connect_args(&mut args);
     let (server, device) = connect_target_args(&args)?;
     if let (Some(server), None) = (server, device) {
         let device = wss::infer_device(&server).await?;
         args.extend(["--device".into(), device]);
+    }
+    #[cfg(windows)]
+    if std::env::var_os(DAEMON_MARKER).is_none() {
+        let (server, device) = connect_target_args(&args)?;
+        if let Some(server) = server {
+            prepare_selected_profile(&server, device.as_deref()).await?;
+        }
     }
     let mut guard = None;
     if is_root()
@@ -983,16 +1192,35 @@ async fn cmd_connect(args: &[String]) -> Result<()> {
     result
 }
 
+#[cfg(windows)]
+fn normalize_windows_connect_args(args: &mut [String]) {
+    for arg in args {
+        if arg == "--bg" {
+            *arg = "--daemon".into();
+        }
+    }
+}
+
 fn lock_tunnel() -> Result<std::fs::File> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .create(true)
-        .write(true)
+    #[cfg(windows)]
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).create(true).write(true);
+    #[cfg(unix)]
+    options
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(data_dir().join(".tunnel.lock"))?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000);
+    let file = options.open(data_dir().join(".tunnel.lock"))?;
     anyhow::ensure!(file.metadata()?.is_file(), "隧道锁不是普通文件");
+    #[cfg(windows)]
+    anyhow::ensure!(
+        file.metadata()?.file_attributes() & 0x400 == 0,
+        "隧道锁不能是链接"
+    );
     anyhow::ensure!(
         file.try_lock().is_ok(),
         "已有 MiaoVPS 隧道或恢复任务运行；请先断开"
@@ -1000,15 +1228,25 @@ fn lock_tunnel() -> Result<std::fs::File> {
     Ok(file)
 }
 
+async fn wait_for_sigterm() {
+    #[cfg(unix)]
+    if let Ok(mut signal) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        signal.recv().await;
+    }
+    #[cfg(windows)]
+    std::future::pending::<()>().await;
+}
+
 async fn supervise_connection(current_args: Vec<String>) -> Result<()> {
     use recovery::SessionExit;
     let mut policy = recovery::RecoveryPolicy::default();
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {},
-            _ = sigterm.recv() => {},
+            _ = wait_for_shutdown_signal() => {},
         }
         let _ = stop_tx.send(true);
     });
@@ -1174,20 +1412,39 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     // 权限先查 — 创建 TUN 和改路由都需要 root，
     // 没有权限就别让用户白等几秒验证
     if !is_root() {
-        if server_prefix.is_some() {
-            return spawn_elevated(args).map(|_| recovery::SessionExit::Stopped);
+        #[cfg(windows)]
+        {
+            if daemon {
+                spawn_elevated(args, false)?;
+                println!(
+                    "✓ 后台连接进程已启动，日志: {}",
+                    data_dir().join(DAEMON_LOG).display()
+                );
+                return Ok(recovery::SessionExit::Stopped);
+            }
+            return run_elevated_foreground(args)
+                .await
+                .map(|_| recovery::SessionExit::Stopped);
         }
-        anyhow::bail!(
-            "创建 TUN 接口和修改路由需要 root 权限。请使用: sudo miaovps connect{}{}",
-            if full_tunnel { " --full" } else { "" },
-            port_override
-                .map(|port| format!(" --port {port}"))
-                .unwrap_or_default()
-        );
+        #[cfg(unix)]
+        {
+            if server_prefix.is_some() {
+                return spawn_elevated(args).map(|_| recovery::SessionExit::Stopped);
+            }
+            anyhow::bail!(
+                "创建 TUN 接口和修改路由需要管理员权限。\n\
+             {ELEVATION_HINT}{}{}",
+                if full_tunnel { " --full" } else { "" },
+                port_override
+                    .map(|port| format!(" --port {port}"))
+                    .unwrap_or_default()
+            );
+        }
     }
 
     // 兼容用户直接写 `sudo miaovps connect <server> --device ...` 的用法。
     // 不能在 root 进程中直接访问原用户 Keychain，否则会沿用旧 profile。
+    #[cfg(unix)]
     if let Some(server_prefix) = server_prefix.as_deref().filter(|_| !retrying) {
         if std::env::var_os("SUDO_USER").is_some() {
             prepare_selected_profile_as_user(server_prefix, device_prefix.as_deref())?;
@@ -1287,8 +1544,6 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     println!();
 
     // ── 1. 验证 ──
-    let mut startup_sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("[1/4] 验证 WSS 与 WireGuard 握手...");
     let handshaker = miaovps_connect::tunnel::WireGuardHandshaker::new(
         client_priv,
@@ -1303,7 +1558,7 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
             false
         } => result,
         _ = tokio::signal::ctrl_c() => return Ok(recovery::SessionExit::Stopped),
-        _ = startup_sigterm.recv() => return Ok(recovery::SessionExit::Stopped),
+        _ = wait_for_sigterm() => return Ok(recovery::SessionExit::Stopped),
         _ = wait_for_stop_request(), if is_daemon_child => return Ok(recovery::SessionExit::Stopped),
     };
     if !verified {
@@ -1391,7 +1646,7 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     };
 
     if full_tunnel && dns_backup.is_some() && !profile.dns.is_empty() {
-        match dns::apply(&profile.dns, &tun_name) {
+        match dns::apply(&profile.dns, &tun_name, &data_dir()) {
             Ok(()) => println!("  DNS 接管: {}", profile.dns.join(", ")),
             Err(e) => {
                 if let Some(ov) = overlay.as_mut() {
@@ -1468,21 +1723,35 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
     /// 没必要让用户断网等它。30s 足够滤掉瞬时抖动（切换 WiFi 本身只需几秒）。
     const OUTAGE_TICKS_BEFORE_FALLBACK: u32 = 6;
 
-    // daemon 没有终端，Ctrl+C 收不到 —— 必须听 SIGTERM 才能被 disconnect 停掉
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("无法注册 SIGTERM 处理")?;
+    // daemon 没有终端，Ctrl+C 收不到 —— macOS 听 SIGTERM，Windows 靠停止请求
+    let shutdown_signal = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_signal);
 
     let mut exit = recovery::SessionExit::Stopped;
     let mut retry_confirmed = false;
     // Generate real transport traffic when retrying an otherwise idle tunnel.
-    // macOS 的 -t 是整体超时；Linux 的 -t 是 TTL，超时用 -w。
+    // macOS 的 -t 是整体超时；Linux 的 -t 是 TTL，超时用 -w；
+    // Windows 的 -n 是次数、-w 是单次应答超时（毫秒），没有 -i 间隔参数。
+    #[cfg(not(windows))]
+    const PING_BASE: [&str; 3] = ["-n", "-i", "1"];
+    #[cfg(windows)]
+    const PING_BASE: [&str; 2] = ["-n", "1"];
     #[cfg(target_os = "macos")]
     const PING_TIMEOUT: [&str; 2] = ["-t", "45"];
     #[cfg(target_os = "linux")]
     const PING_TIMEOUT: [&str; 2] = ["-w", "45"];
+    #[cfg(windows)]
+    const PING_TIMEOUT: [&str; 2] = ["-w", "45000"];
     let mut recovery_ping = if retrying {
-        match tokio::process::Command::new("ping")
-            .args(["-n", "-i", "1"])
+        #[cfg(unix)]
+        let ping = std::path::PathBuf::from("ping");
+        #[cfg(windows)]
+        let ping = miaovps_app::secure_storage::system_program("ping.exe")?;
+        let mut command = tokio::process::Command::new(ping);
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        match command
+            .args(PING_BASE)
             .args(PING_TIMEOUT)
             .arg(&profile.peer_ip)
             .stdout(std::process::Stdio::null())
@@ -1519,8 +1788,8 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
                 }
             }
             _ = tokio::signal::ctrl_c() => break,
-            _ = sigterm.recv() => {
-                println!("\n收到 SIGTERM，开始收尾");
+            _ = &mut shutdown_signal => {
+                println!("\n收到进程停止信号，开始收尾");
                 break;
             }
             _ = tick.tick() => {
@@ -1684,7 +1953,7 @@ async fn cmd_connect_once(args: &[String], retrying: bool) -> Result<recovery::S
 
 async fn cmd_disconnect(_args: &[String]) -> Result<()> {
     if !is_root() {
-        anyhow::bail!("清理路由需要 root 权限，请使用: sudo miaovps disconnect");
+        anyhow::bail!("清理路由需要管理员权限，{DISCONNECT_HINT}");
     }
 
     println!("清理残留状态...");
@@ -1743,8 +2012,8 @@ async fn cmd_disconnect(_args: &[String]) -> Result<()> {
 /// 停掉 daemon 隧道进程并等它退出。
 ///
 /// 隧道自己的 shutdown 会还原 DNS 并撤路由，比外部清理更准确
-/// （它知道当前是接管还是已回落状态）。所以先发 SIGTERM 让它自己收尾；
-/// 旧版 daemon 不响应 SIGTERM 时再升级为 SIGKILL，由本命令继续清理路由和 DNS。
+/// （它知道当前是接管还是已回落状态）。所以先发停止信号让它自己收尾；
+/// 旧版 daemon 不响应时再升级为强杀，由本命令继续清理路由和 DNS。
 fn stop_daemon_if_running() -> Result<()> {
     let state = TunnelState::load(&data_dir());
     if state.status == TunnelStatus::Disconnected || state.pid == 0 {
@@ -1770,7 +2039,7 @@ fn stop_daemon_if_running() -> Result<()> {
     }
 
     println!("  停止隧道进程 (pid {})...", state.pid);
-    if !send_signal(state.pid, libc::SIGTERM)? {
+    if !send_signal(state.pid, DAEMON_TERM_SIGNAL)? {
         println!("  隧道进程已退出");
         return Ok(());
     }
@@ -1793,7 +2062,7 @@ fn stop_daemon_if_running() -> Result<()> {
     }
 
     println!("  ⚠ SIGTERM 无响应，正在强制终止隧道进程 {}", state.pid);
-    if !send_signal(state.pid, libc::SIGKILL)? || wait_for_daemon_exit(state.pid, 50)? {
+    if !send_signal(state.pid, DAEMON_KILL_SIGNAL)? || wait_for_daemon_exit(state.pid, 50)? {
         println!("  隧道进程已强制终止");
         return Ok(());
     }
@@ -1802,6 +2071,7 @@ fn stop_daemon_if_running() -> Result<()> {
 }
 
 /// 读取指定 PID 的完整命令行；进程不存在时返回 None。
+#[cfg(unix)]
 fn process_command(pid: u32) -> Result<Option<String>> {
     let output = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
@@ -1814,21 +2084,53 @@ fn process_command(pid: u32) -> Result<Option<String>> {
     Ok((!command.is_empty()).then_some(command))
 }
 
+/// 读取指定 PID 的完整命令行；进程不存在时返回 None。
+///
+/// Windows 用 CIM 查命令行 —— `tasklist` 只能给映像名，不足以证明
+/// 状态文件里的 PID 真是本程序的 daemon。
+#[cfg(windows)]
+fn process_command(pid: u32) -> Result<Option<String>> {
+    use std::os::windows::process::CommandExt;
+    let script = format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine");
+    let output = Command::new(miaovps_app::secure_storage::system_program(
+        "WindowsPowerShell\\v1.0\\powershell.exe",
+    )?)
+    .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+    .output()
+    .context("无法核对隧道进程")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let command = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!command.is_empty()).then_some(command))
+}
+
 /// 只认可 `miaovps connect ... --daemon`，避免状态文件 PID 被复用时误杀。
 fn is_miaovps_daemon_command(command: &str) -> bool {
-    let mut words = command.split_whitespace();
-    let Some(executable) = words.next() else {
-        return false;
+    let command = command.trim_start();
+    let (executable, arguments) = if let Some(quoted) = command.strip_prefix('"') {
+        let Some((executable, arguments)) = quoted.split_once('"') else {
+            return false;
+        };
+        (executable, arguments)
+    } else {
+        let Some((executable, arguments)) = command.split_once(char::is_whitespace) else {
+            return false;
+        };
+        (executable, arguments)
     };
-    let executable_matches = std::path::Path::new(executable)
+    let name = std::path::Path::new(executable)
         .file_name()
-        .and_then(|name| name.to_str())
-        == Some("miaovps");
-    let args: Vec<_> = words.collect();
+        .and_then(|name| name.to_str());
+    let executable_matches =
+        name.is_some_and(|name| name == "miaovps" || (cfg!(windows) && name == "miaovps.exe"));
+    let args: Vec<_> = arguments.split_whitespace().collect();
     executable_matches && args.contains(&"connect") && args.contains(&"--daemon")
 }
 
 /// 返回 false 表示进程已经不存在。
+#[cfg(unix)]
 fn send_signal(pid: u32, signal: i32) -> Result<bool> {
     // Safety: kill 仅向已核验 PID 投递信号，无内存操作。
     if unsafe { libc::kill(pid as i32, signal) } == 0 {
@@ -1840,6 +2142,44 @@ fn send_signal(pid: u32, signal: i32) -> Result<bool> {
     }
     Err(error).with_context(|| format!("无法向隧道进程 {pid} 发送停止信号"))
 }
+
+/// 返回 false 表示进程已经不存在。
+///
+/// Windows 没有信号：温和停止走 daemon 自己会看的停止请求文件，
+/// 强制终止才用 `taskkill`。两档语义与 SIGTERM/SIGKILL 一致。
+#[cfg(windows)]
+fn send_signal(pid: u32, signal: i32) -> Result<bool> {
+    use std::os::windows::process::CommandExt;
+    if signal == DAEMON_TERM_SIGNAL {
+        TunnelState::request_stop(&data_dir()).context("无法请求隧道进程停止")?;
+        return Ok(true);
+    }
+
+    let output = Command::new(miaovps_app::secure_storage::system_program("taskkill.exe")?)
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .output()
+        .context("无法强制终止隧道进程")?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    if process_command(pid)?.is_none() {
+        return Ok(false);
+    }
+    anyhow::bail!(
+        "无法终止隧道进程 {pid}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+}
+
+#[cfg(unix)]
+const DAEMON_TERM_SIGNAL: i32 = libc::SIGTERM;
+#[cfg(unix)]
+const DAEMON_KILL_SIGNAL: i32 = libc::SIGKILL;
+#[cfg(windows)]
+const DAEMON_TERM_SIGNAL: i32 = 15;
+#[cfg(windows)]
+const DAEMON_KILL_SIGNAL: i32 = 9;
 
 fn wait_for_daemon_exit(pid: u32, attempts: usize) -> Result<bool> {
     for _ in 0..attempts {
@@ -1934,10 +2274,40 @@ fn cmd_profile_show() -> Result<()> {
 //  路由管理工具
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-/// 是否以 root 运行 — TUN 创建和路由修改都需要
+/// 是否已提权 — TUN 创建和路由修改都需要
+#[cfg(unix)]
 fn is_root() -> bool {
     // Safety: getuid 无参数、无副作用，总是成功
     unsafe { libc::getuid() == 0 }
+}
+
+/// Windows 的进程令牌直接说明当前进程是否已提权。
+#[cfg(windows)]
+fn is_root() -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut length = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        )
+    };
+    unsafe {
+        CloseHandle(token);
+    }
+    ok != 0 && elevation.TokenIsElevated != 0
 }
 
 /// 删除隧道相关路由，逐条静默 — 清理路径上任何一条失败都不该中断其余清理
@@ -2064,7 +2434,7 @@ impl FullTunnelOverlay {
             return Err(e);
         }
 
-        if let Err(e) = dns::apply(&self.dns_servers, &self.tun_name) {
+        if let Err(e) = dns::apply(&self.dns_servers, &self.tun_name, &self.data_dir) {
             if let Some(backup) = &self.dns_backup {
                 if let Err(restore_error) = backup.restore(&self.data_dir) {
                     eprintln!("    ⚠ DNS 还原失败: {restore_error}");
@@ -2316,6 +2686,53 @@ fn human_bytes(n: u64) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_bg_maps_to_the_existing_daemon_mode() {
+        let mut args = argv(&["miaovps", "connect", "--full", "--bg"]);
+        normalize_windows_connect_args(&mut args);
+        assert!(args.iter().any(|arg| arg == "--daemon"));
+        assert_eq!(connect_target_args(&args).unwrap(), (None, None));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn foreground_reports_elevated_start_failure() {
+        let child = tokio::spawn(async { anyhow::bail!("test startup failure") });
+        let error =
+            watch_elevated_foreground(std::path::Path::new("."), 0, child, std::future::pending())
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("test startup failure"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn foreground_cancel_survives_startup_clearing_old_stop_request() {
+        let dir = std::env::temp_dir().join(format!("miaovps-foreground-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let child_dir = dir.clone();
+        let child = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !TunnelState::stop_requested(&child_dir) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                TunnelState::clear_stop_request(&child_dir);
+                while !TunnelState::stop_requested(&child_dir) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("前台停止请求没有重新发出")?;
+            Ok(())
+        });
+        watch_elevated_foreground(&dir, 0, child, async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!TunnelState::stop_requested(&dir));
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
@@ -2469,6 +2886,13 @@ mod tests {
 
     #[test]
     fn recognizes_only_miaovps_connect_daemons() {
+        #[cfg(windows)]
+        assert!(is_miaovps_daemon_command(
+            r#""C:\Program Files\MiaoVPS\miaovps.exe" connect --daemon"#
+        ));
+        assert!(!is_miaovps_daemon_command(
+            "\"unterminated connect --daemon"
+        ));
         assert!(is_miaovps_daemon_command(
             "/Users/example/.cargo/bin/miaovps connect --full --daemon"
         ));

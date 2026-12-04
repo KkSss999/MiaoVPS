@@ -3,14 +3,16 @@ use anyhow::{bail, ensure, Context, Result};
 use miaovps_app::session::open_provisioner;
 use miaovps_provisioner::WssDeployment;
 use miaovps_wss::security;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
     io::{Read, Write},
     net::Ipv4Addr,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
+#[cfg(unix)]
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -20,6 +22,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     check_private_dir(path)
 }
 
+#[cfg(unix)]
 pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
@@ -30,6 +33,7 @@ pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn identity_owner() -> Result<u32> {
     if super::is_root() {
         if let Some(uid) = std::env::var_os("SUDO_UID") {
@@ -40,6 +44,7 @@ fn identity_owner() -> Result<u32> {
     Ok(unsafe { libc::geteuid() })
 }
 
+#[cfg(unix)]
 pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -56,6 +61,93 @@ pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     file.read_to_end(&mut data)?;
     Ok(data)
+}
+
+#[cfg(windows)]
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    check_private_dir(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_dir() && meta.file_attributes() & 0x400 == 0,
+        "WSS 配置目录不是安全的真实目录"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(0x0020_0000)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= 131072,
+        "WSS 文件无效"
+    );
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let plain = miaovps_app::secure_storage::unprotect(&bytes)?;
+    ensure!(plain.len() <= 65536, "WSS 文件过大");
+    Ok(plain)
+}
+
+pub(crate) fn client_tls(
+    server: &Path,
+    pin: [u8; 32],
+    cert: &Path,
+    key: &Path,
+) -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    security::client_config_from_pem(
+        &read_private(server)?,
+        pin,
+        &read_private(cert)?,
+        &read_private(key)?,
+    )
+}
+
+#[cfg(unix)]
+fn ensure_identity(path: &Path, label: &str) -> Result<()> {
+    security::ensure_identity(path, None, label)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_identity(path: &Path, label: &str) -> Result<()> {
+    let created = match std::fs::create_dir(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e.into()),
+    };
+    let result = (|| -> Result<()> {
+        check_private_dir(path)?;
+        if created {
+            let (cert, key) = security::generate(None, label)?;
+            write_new(&path.join("key.pem"), key.as_bytes())?;
+            write_new(&path.join("cert.pem"), cert.as_bytes())?;
+        }
+        let cert = read_private(&path.join("cert.pem"))?;
+        let key = read_private(&path.join("key.pem"))?;
+        security::client_config_from_pem(&cert, security::fingerprint_pem(&cert)?, &cert, &key)?;
+        Ok(())
+    })();
+    if created && result.is_err() {
+        let _ = std::fs::remove_file(path.join("key.pem"));
+        let _ = std::fs::remove_file(path.join("cert.pem"));
+        let _ = std::fs::remove_dir(path);
+    }
+    result
 }
 
 pub struct TunnelBridge {
@@ -115,19 +207,13 @@ pub async fn probe_profile(profile: &super::ConnectionProfile) -> Result<()> {
     check_private_dir(&identity)?;
     let pin = saved_pin(&node)?.context("请先部署该节点的 WSS 配置")?;
     let token = token(&node, false)?;
-    read_private(&identity.join("cert.pem"))?;
-    read_private(&identity.join("key.pem"))?;
-    read_private(&node.join("server/cert.pem"))?;
-    security::probe(
-        profile.server_addr()?.ip(),
-        443,
+    let tls = client_tls(
         &node.join("server/cert.pem"),
         security::parse_fingerprint(&pin)?,
         &identity.join("cert.pem"),
         &identity.join("key.pem"),
-        &token,
-    )
-    .await
+    )?;
+    security::probe_with_tls(profile.server_addr()?.ip(), 443, tls, &token).await
 }
 
 async fn target_for_profile(
@@ -234,10 +320,7 @@ async fn start_with_node(
     check_private_dir(&device_path).context("请先登记该设备的 WSS 证书")?;
     let pin = saved_pin(&path)?.context("请先部署该节点的 WSS 配置")?;
     let token = token(&path, false)?;
-    read_private(&device_path.join("cert.pem"))?;
-    read_private(&device_path.join("key.pem"))?;
-    read_private(&path.join("server/cert.pem"))?;
-    let tls = security::client_config(
+    let tls = client_tls(
         &path.join("server/cert.pem"),
         security::parse_fingerprint(&pin)?,
         &device_path.join("cert.pem"),
@@ -263,6 +346,7 @@ async fn start_with_node(
     Ok((TunnelBridge { start, task }, native, validation))
 }
 
+#[cfg(unix)]
 pub(crate) fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -271,6 +355,18 @@ pub(crate) fn write_new(path: &Path, data: &[u8]) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn write_new(path: &Path, data: &[u8]) -> Result<()> {
+    let protected = miaovps_app::secure_storage::protect(data)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(&protected)?;
     file.sync_all()?;
     Ok(())
 }
@@ -322,9 +418,8 @@ pub(crate) fn saved_pin(node: &Path) -> Result<Option<String>> {
     private_dir(&server)?;
     let pin = String::from_utf8(read_private(&server.join("pin"))?)?;
     let parsed = security::parse_fingerprint(&pin)?;
-    let certs = security::certificates(&server.join("cert.pem"))?;
     ensure!(
-        certs.len() == 1 && security::fingerprint(&certs[0]) == parsed,
+        security::fingerprint_pem(&read_private(&server.join("cert.pem"))?)? == parsed,
         "保存的服务端证书与指纹不符"
     );
     Ok(Some(pin))
@@ -439,7 +534,7 @@ pub async fn command(args: &[String]) -> Result<()> {
             };
             let binary = linux_binary(&path)?;
             let _lock = svc.deployment_lock()?;
-            security::ensure_identity(&device_path, None, &format!("MiaoVPS {}", device.id))?;
+            ensure_identity(&device_path, &format!("MiaoVPS {}", device.id))?;
             let certificate = read_private(&device_path.join("cert.pem"))?;
             let expected = saved_pin(&node_path)?.unwrap_or_default();
             let transaction = uuid::Uuid::new_v4().simple().to_string();
@@ -481,22 +576,19 @@ pub async fn command(args: &[String]) -> Result<()> {
                 );
                 save_server(&node_path, cert.as_bytes(), pin)?;
                 let saved_cert = node_path.join("server/cert.pem");
-                let certs = security::certificates(&saved_cert)?;
                 ensure!(
-                    certs.len() == 1 && security::fingerprint(&certs[0]) == parsed,
+                    security::fingerprint_pem(&read_private(&saved_cert)?)? == parsed,
                     "服务端证书指纹不匹配"
                 );
-                security::probe(
-                    ip.into(),
-                    443,
+                let tls = client_tls(
                     &saved_cert,
                     parsed,
                     &device_path.join("cert.pem"),
                     &device_path.join("key.pem"),
-                    &token,
-                )
-                .await
-                .context("WSS 双向 TLS 或鉴权验证失败")?;
+                )?;
+                security::probe_with_tls(ip.into(), 443, tls, &token)
+                    .await
+                    .context("WSS 双向 TLS 或鉴权验证失败")?;
                 tokio::time::timeout(Duration::from_secs(15), ssh.finish_wss(&transaction, true))
                     .await
                     .context("WSS 提交结果未知")??;
@@ -551,6 +643,119 @@ pub async fn command(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an explicitly imported real device and changes its server peer endpoint"]
+    async fn live_wss_wireguard_handshake() {
+        let profile = super::super::ConnectionProfile::load(&super::super::data_dir()).unwrap();
+        let (server, device) = infer_target(&profile).await.unwrap();
+        let (_bridge, _native, validation) =
+            start_tunnel(&server, &device, &profile).await.unwrap();
+        let handshaker = miaovps_connect::tunnel::WireGuardHandshaker::new(
+            profile.client_private_bytes().unwrap(),
+            profile.server_public_bytes().unwrap(),
+            validation.peer_addr().unwrap(),
+        );
+        let mut success = false;
+        for _ in 0..3 {
+            if handshaker.try_handshake_on(&validation).await.is_ok() {
+                success = true;
+                break;
+            }
+        }
+        assert!(success, "WSS WireGuard handshake failed");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an explicitly imported real device and sends a DNS query through it"]
+    async fn live_wss_dns_packet() {
+        use boringtun::noise::{Tunn, TunnResult};
+        use std::time::Duration;
+        let profile = super::super::ConnectionProfile::load(&super::super::data_dir()).unwrap();
+        let (server, device) = infer_target(&profile).await.unwrap();
+        let (_bridge, _native, socket) = start_tunnel(&server, &device, &profile).await.unwrap();
+        let mut tunnel = Tunn::new(
+            profile.client_private_bytes().unwrap().into(),
+            profile.server_public_bytes().unwrap().into(),
+            None,
+            Some(25),
+            0x00ab1234,
+            None,
+        );
+        let mut buffer = [0u8; 2048];
+        let init = match tunnel.format_handshake_initiation(&mut buffer, true) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("init failed: {other:?}"),
+        };
+        let mut encrypted = [0u8; 2048];
+        let mut received = None;
+        for _ in 0..8 {
+            socket.send(&init).await.unwrap();
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut encrypted)).await
+            {
+                received = Some(n);
+                break;
+            }
+        }
+        let n = received.expect("no handshake response");
+        let reply = match tunnel.decapsulate(None, &encrypted[..n], &mut buffer) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("handshake failed: {other:?}"),
+        };
+        socket.send(&reply).await.unwrap();
+        let source: std::net::Ipv4Addr = profile.client_ip.parse().unwrap();
+        let target: std::net::Ipv4Addr = profile.dns[0].parse().unwrap();
+        let dns: &[u8] = &[
+            0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 101, 120, 97, 109, 112, 108, 101, 3, 99,
+            111, 109, 0, 0, 1, 0, 1,
+        ];
+        let mut packet = vec![0u8; 28 + dns.len()];
+        packet[0] = 0x45;
+        let length = packet.len() as u16;
+        packet[2..4].copy_from_slice(&length.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&source.octets());
+        packet[16..20].copy_from_slice(&target.octets());
+        packet[20..22].copy_from_slice(&55123u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
+        packet[28..].copy_from_slice(dns);
+        let mut sum = packet[..20]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]) as u32)
+            .sum::<u32>();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        let data = match tunnel.encapsulate(&packet, &mut buffer) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("encapsulation failed: {other:?}"),
+        };
+        socket.send(&data).await.unwrap();
+        let found = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let n = socket.recv(&mut encrypted).await.unwrap();
+                if let TunnResult::WriteToTunnelV4(p, _) =
+                    tunnel.decapsulate(None, &encrypted[..n], &mut buffer)
+                {
+                    if p.len() >= 40
+                        && p[9] == 17
+                        && p[20..22] == 53u16.to_be_bytes()
+                        && p[28..30] == [0x12, 0x34]
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "no DNS reply returned through WireGuard");
+    }
 
     #[test]
     fn profile_only_selects_one_enabled_matching_device() {
@@ -641,7 +846,15 @@ mod tests {
         assert_eq!(token(&dir, false).unwrap(), first);
         let identity = dir.join("identity");
         let ip = "203.0.113.10".parse().unwrap();
-        let pin = security::ensure_identity(&identity, Some(ip), "server").unwrap();
+        private_dir(&identity).unwrap();
+        let (generated, key) = security::generate(Some(ip), "server").unwrap();
+        write_new(&identity.join("cert.pem"), generated.as_bytes()).unwrap();
+        write_new(&identity.join("key.pem"), key.as_bytes()).unwrap();
+        let pin = security::fingerprint_pem(generated.as_bytes())
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let cert = read_private(&identity.join("cert.pem")).unwrap();
         save_server(&dir, &cert, &pin).unwrap();
         assert_eq!(saved_pin(&dir).unwrap(), Some(pin.clone()));

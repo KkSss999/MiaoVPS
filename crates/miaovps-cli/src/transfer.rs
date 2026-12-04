@@ -4,7 +4,9 @@ use miaovps_app::{tunnel::TunnelState, AppService};
 use miaovps_core::Device;
 use miaovps_wss::security;
 use serde::{Deserialize, Serialize};
-use std::{io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{io::Read, path::PathBuf};
 
 use crate::{profile::ConnectionProfile, wss};
 
@@ -75,7 +77,7 @@ pub async fn export(svc: &AppService, device: &Device) -> Result<()> {
     wss::check_private_dir(&identity).context("请先使用 wss deploy 登记设备")?;
     let pin = wss::saved_pin(&node)?.context("请先部署 WSS")?;
     let token = wss::token(&node, false)?;
-    security::client_config(
+    wss::client_tls(
         &node.join("server/cert.pem"),
         security::parse_fingerprint(&pin)?,
         &identity.join("cert.pem"),
@@ -104,10 +106,103 @@ pub async fn export(svc: &AppService, device: &Device) -> Result<()> {
         &device.id[..8],
         uuid::Uuid::new_v4().simple()
     ));
+    #[cfg(unix)]
     wss::write_new(&path, &serde_json::to_vec_pretty(&bundle)?)?;
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        let mut file = create_private_export(&path)?;
+        file.write_all(&serde_json::to_vec_pretty(&bundle)?)?;
+        file.sync_all()?;
+    }
     println!("✓ 已导出设备连接配置: {}", path.display());
     println!("  文件包含设备私钥和访问令牌，请通过可信方式传输，导入后妥善删除。\n  目标设备运行: miaovps import <文件路径>");
     Ok(())
+}
+
+/// Export is intentionally portable plaintext, so deny inherited broad ACLs at creation.
+#[cfg(windows)]
+fn create_private_export(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL},
+    };
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)\0"
+        .encode_utf16()
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    let error = (handle == INVALID_HANDLE_VALUE).then(std::io::Error::last_os_error);
+    unsafe {
+        LocalFree(descriptor);
+    }
+    match error {
+        Some(error) => Err(error),
+        None => Ok(unsafe { std::fs::File::from_raw_handle(handle) }),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_export_tests {
+    use super::create_private_export;
+    use std::io::Write;
+
+    #[test]
+    fn export_has_protected_acl_and_does_not_overwrite() {
+        let dir = std::env::temp_dir().join(format!("miaovps-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("device.json");
+        let mut file = create_private_export(&path).unwrap();
+        file.write_all(b"test").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"test");
+        assert_eq!(
+            create_private_export(&path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let quoted = crate::net::ps_quote(&path.to_string_lossy());
+        let script = format!("$a=[IO.File]::GetAccessControl('{quoted}'); $s=@($a.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]) | ForEach-Object {{ $_.IdentityReference.Value }}); if (-not $a.AreAccessRulesProtected -or $s.Count -ne 3 -or @($s | Where-Object {{ $_ -notin @('S-1-3-4','S-1-5-18','S-1-5-32-544') }}).Count -ne 0) {{ exit 1 }}");
+        let output = crate::net::powershell(&script).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 }
 
 pub async fn import(args: &[String]) -> Result<()> {
@@ -119,12 +214,25 @@ pub async fn import(args: &[String]) -> Result<()> {
         !TunnelState::load(&crate::data_dir()).occupies_tunnel(),
         "请先断开运行中的 MiaoVPS 隧道"
     );
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(source)
-        .context("无法打开设备配置")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(source).context("无法打开设备配置")?;
     let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "设备配置不能是链接"
+        );
+    }
     ensure!(
         metadata.is_file() && metadata.len() <= 65536,
         "设备配置必须是小于 64 KiB 的普通文件"
@@ -170,7 +278,7 @@ pub async fn import(args: &[String]) -> Result<()> {
             )?;
             wss::write_new(&temp.join("token"), bundle.token.as_bytes())?;
             wss::write_new(&temp.join("bundle.json"), &serde_json::to_vec(&bundle)?)?;
-            security::client_config(
+            wss::client_tls(
                 &server.join("cert.pem"),
                 security::parse_fingerprint(&bundle.server_fingerprint)?,
                 &identity.join("cert.pem"),

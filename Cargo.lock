@@ -1449,6 +1449,8 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1457,6 +1459,7 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64",
+ "boringtun",
  "libc",
  "miaovps-app",
  "miaovps-connect",
@@ -1466,12 +1469,14 @@ dependencies = [
  "miaovps-storage",
  "miaovps-wireguard-config",
  "miaovps-wss",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
  "x25519-dalek",
 ]
 
@@ -1489,6 +1494,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tun",
+ "windows-sys 0.61.2",
+ "wintun",
  "x25519-dalek",
 ]
 
@@ -1631,6 +1638,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

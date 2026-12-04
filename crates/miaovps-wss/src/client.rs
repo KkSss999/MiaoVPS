@@ -3,7 +3,11 @@ use anyhow::{bail, Context, Result};
 use axum::http::header::AUTHORIZATION;
 use futures_util::{SinkExt, StreamExt};
 use rustls::ClientConfig;
-use std::{net::SocketAddr, os::fd::AsRawFd, sync::Arc, time::Duration};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpSocket, UdpSocket},
     time::{Instant, MissedTickBehavior},
@@ -23,8 +27,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const PONG_TIMEOUT: Duration = Duration::from_secs(40);
 
+/// Selects the interface name on Unix or the decimal IPv4 interface index on Windows.
 pub type InterfaceSelector = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
+#[cfg(unix)]
 fn bind_interface(socket: &TcpSocket, interface: &str) -> Result<()> {
     let name = std::ffi::CString::new(interface).context("出口网卡名称无效")?;
     #[cfg(target_os = "macos")]
@@ -51,6 +57,31 @@ fn bind_interface(socket: &TcpSocket, interface: &str) -> Result<()> {
             libc::SO_BINDTODEVICE,
             name.as_ptr() as *const libc::c_void,
             name.as_bytes_with_nul().len() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("无法绑定物理出口网卡");
+    }
+    Ok(())
+}
+
+/// Windows uses an IPv4 interface index, returned in decimal by the selector.
+#[cfg(windows)]
+fn bind_interface(socket: &TcpSocket, interface: &str) -> Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
+
+    let index: u32 = interface.parse().context("出口网卡索引无效")?;
+    if index == 0 {
+        bail!("出口网卡索引无效");
+    }
+    let index = index.to_be();
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as _,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            &index as *const u32 as *const u8,
+            std::mem::size_of_val(&index) as i32,
         )
     };
     if result != 0 {
@@ -191,6 +222,8 @@ mod tests {
     fn binds_only_to_an_existing_interface() {
         let socket = TcpSocket::new_v4().unwrap();
         assert!(bind_interface(&socket, "miaovps-no-such-interface").is_err());
+        #[cfg(windows)]
+        assert!(bind_interface(&socket, "0").is_err());
         #[cfg(target_os = "macos")]
         bind_interface(&socket, "lo0").unwrap();
         #[cfg(target_os = "linux")]
@@ -199,5 +232,42 @@ mod tests {
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn binds_to_the_requested_windows_interface() {
+        use windows_sys::Win32::Networking::WinSock::{getsockopt, IPPROTO_IP, IP_UNICAST_IF};
+
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-NetIPAddress -IPAddress '127.0.0.1' -ErrorAction Stop).InterfaceIndex",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let index = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let socket = TcpSocket::new_v4().unwrap();
+        bind_interface(&socket, &index.to_string()).unwrap();
+        let mut actual = 0_u32;
+        let mut length = std::mem::size_of_val(&actual) as i32;
+        let result = unsafe {
+            getsockopt(
+                socket.as_raw_socket() as _,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                &mut actual as *mut u32 as *mut u8,
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(actual, index);
     }
 }

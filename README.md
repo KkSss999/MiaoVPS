@@ -145,26 +145,36 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --all-features
 ```
 
+On Windows x64, extract the release archive and keep `wintun.dll` beside
+`miaovps.exe`. Import an exported device file, then connect from PowerShell:
+
+```powershell
+.\miaovps.exe import 'C:\path\to\device.json'
+.\miaovps.exe validate
+.\miaovps.exe connect --full
+```
+
+Approve the administrator prompt. Press Ctrl+C to disconnect, or use `--bg`
+for Windows background mode. See the [Windows client guide](docs/windows-client.md)
+for background disconnect, security, and recovery details.
+
 Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), and
 do not include real infrastructure addresses, credentials, private keys,
 exported WireGuard configurations, or local MiaoVPS data in issues or commits.
 
 ## Releases
 
-Pull requests run the workspace tests on macOS and Linux. A push to `main` runs
-the same checks, then builds macOS Apple Silicon, macOS Intel, and Linux x86_64
+Pull requests run the workspace tests on macOS, Linux, and Windows. A push to `main` runs
+the same checks, then builds macOS Apple Silicon, macOS Intel, Linux x86_64, and Windows x64
 archives and publishes a GitHub Release for the workspace version in `Cargo.toml`.
 An existing release is not replaced. Release archives contain program binaries,
 not device keys or personal connection profiles. macOS binaries are not notarized.
 
 ## Project status
 
-MiaoVPS is **pre-1.0**. The Rust workspace and the macOS and Linux client tunnel
-paths are the currently exercised development path. SSH management may be
-portable, but a platform must not be considered supported until its TUN,
-routing, DNS, privilege, and recovery behavior have been validated end to end.
-The WSS relay and encrypted WireGuard traffic have been exercised against a VPS;
-full-tunnel and network-change acceptance is still required on each client.
+MiaoVPS is **pre-1.0**. WSS client connections have been exercised on Windows,
+macOS, and Linux. Full-tunnel behavior and network-change recovery still need
+validation in each environment, especially when other VPNs or proxies are active.
 
 Use a non-critical VPS first and retain provider-console access. Review the
 [security policy](SECURITY.md) and [deployment guide](docs/deployment.md) before

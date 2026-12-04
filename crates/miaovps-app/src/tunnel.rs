@@ -263,23 +263,21 @@ impl TunnelState {
 /// 独立解析而不复用 CLI 的 ConnectionProfile：那个结构在 cli crate 里，
 /// 且 load 会做完整校验（坏 profile 直接报错），这里只需要一个地址。
 fn profile_client_ip(data_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(data_dir.join("profile.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let raw = std::fs::read(data_dir.join("profile.json")).ok()?;
+    #[cfg(windows)]
+    let raw = crate::secure_storage::unprotect(&raw).unwrap_or(raw);
+    let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     json.get("client_ip")?.as_str().map(|s| s.to_string())
 }
 
 /// 某个 TUN 接口上是否绑着这个地址
+#[cfg(target_os = "macos")]
 fn utun_has_address(addr: &str) -> bool {
     if addr.is_empty() {
         return false;
     }
 
-    #[cfg(target_os = "macos")]
     let output = std::process::Command::new("ifconfig").output();
-    #[cfg(target_os = "linux")]
-    let output = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show"])
-        .output();
 
     let Ok(out) = output else {
         return false;
@@ -287,18 +285,56 @@ fn utun_has_address(addr: &str) -> bool {
     let text = String::from_utf8_lossy(&out.stdout);
 
     // macOS: `inet 10.66.66.3 --> 10.66.66.1`
-    #[cfg(target_os = "macos")]
-    {
-        text.lines()
-            .filter_map(|l| l.trim().strip_prefix("inet "))
-            .any(|rest| rest.split_whitespace().next() == Some(addr))
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("inet "))
+        .any(|rest| rest.split_whitespace().next() == Some(addr))
+}
+
+/// Linux: `2: tun0    inet 10.66.66.3/24 scope global tun0`
+#[cfg(target_os = "linux")]
+fn utun_has_address(addr: &str) -> bool {
+    if addr.is_empty() {
+        return false;
     }
 
-    // Linux: `2: tun0    inet 10.66.66.3/24 scope global tun0`
-    #[cfg(target_os = "linux")]
-    {
-        ip_addr_output_has(&text, addr)
+    let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+    else {
+        return false;
+    };
+    ip_addr_output_has(&String::from_utf8_lossy(&out.stdout), addr)
+}
+
+/// Windows: 只要 Wintun 网卡上还有这个地址
+#[cfg(windows)]
+fn utun_has_address(addr: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    if addr.is_empty() {
+        return false;
     }
+
+    // Get-NetIPAddress 是只读查询，不需要管理员权限
+    let Ok(program) =
+        crate::secure_storage::system_program("WindowsPowerShell\\v1.0\\powershell.exe")
+    else {
+        return false;
+    };
+    let Ok(out) = std::process::Command::new(program)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-NetIPAddress -InterfaceAlias 'MiaoVPS' -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress",
+        ])
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.trim() == addr)
 }
 
 /// 从 `ip -4 -o addr show` 的输出里找地址（含前缀长度的形式）
@@ -327,6 +363,7 @@ fn ip_addr_output_has(text: &str, addr: &str) -> bool {
 /// 隧道都判成 `Stale`：前端显示「异常退出」，而下一次 connect 因为
 /// `Stale` 分支会先跑一次 disconnect —— **把正在工作的隧道亲手拆掉**，
 /// 用户陷入「连上→显示崩溃→再连→真的断掉」的死循环。
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -336,6 +373,39 @@ fn process_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Windows 没有 `kill(pid, 0)` 语义，用系统自带的 `tasklist` 查 PID。
+///
+/// 只做存在性检查，不终止或修改目标进程。CSV 输出 + 按列取值，
+/// 因此不依赖系统语言的列名。
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    if pid == 0 {
+        return false;
+    }
+
+    let filter = format!("PID eq {pid}");
+    let Ok(program) = crate::secure_storage::system_program("tasklist.exe") else {
+        return false;
+    };
+    let Ok(output) = std::process::Command::new(program)
+        .args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"])
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split(',').nth(1))
+        .filter_map(|raw| raw.trim_matches('"').parse::<u32>().ok())
+        .any(|found| found == pid)
 }
 
 pub fn now_secs() -> i64 {
@@ -407,11 +477,10 @@ mod tests {
     /// 于是 App 每次连接都会拆掉自己刚建好的隧道。
     #[test]
     fn root_owned_pid_is_alive_not_stale() {
-        // pid 1 (launchd) 属于 root，普通用户对它 kill(0) 必然 EPERM
-        assert!(
-            process_alive(1),
-            "对 root 进程 kill(0) 返回 EPERM，必须判为存活"
-        );
+        // Unix: pid 1 (launchd) 属于 root，普通用户对它 kill(0) 必然 EPERM。
+        // Windows: 没有对应的固定 root 进程，用当前测试进程自己。
+        let live = if cfg!(windows) { std::process::id() } else { 1 };
+        assert!(process_alive(live), "存活进程必须判为存活");
     }
 
     #[test]
@@ -427,7 +496,7 @@ mod tests {
         let mut state = TunnelState::connecting(TunnelMode::Full, "x".into(), "y".into());
         state.status = TunnelStatus::Connected;
         state.session_alive = true;
-        state.pid = 1; // 活着（root 的 launchd）
+        state.pid = std::process::id(); // 一定存活
         state.updated_at = now_secs() - HEARTBEAT_TIMEOUT - 5;
         state.save(&dir).unwrap();
 
@@ -443,7 +512,7 @@ mod tests {
         let mut state = TunnelState::connecting(TunnelMode::Full, "x".into(), "y".into());
         state.status = TunnelStatus::Connected;
         state.session_alive = true;
-        state.pid = 1;
+        state.pid = std::process::id();
         state.updated_at = now_secs();
         state.save(&dir).unwrap();
 
@@ -568,6 +637,18 @@ mod tests {
         .unwrap();
         assert_eq!(profile_client_ip(&dir).as_deref(), Some("10.66.66.3"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_reads_user_protected_profile() {
+        let dir =
+            std::env::temp_dir().join(format!("miaovps-profile-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = crate::secure_storage::protect(br#"{"client_ip":"10.66.66.3"}"#).unwrap();
+        std::fs::write(dir.join("profile.json"), data).unwrap();
+        assert_eq!(profile_client_ip(&dir).as_deref(), Some("10.66.66.3"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

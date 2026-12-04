@@ -17,13 +17,14 @@ artifacts stay under the repository-level `target/` directory.
 
 ## Client requirements
 
-`miaovps connect` and `miaovps disconnect` run as root, because they create a
-TUN interface and change the routing table.
+`miaovps connect` and `miaovps disconnect` need elevated privileges because
+they create a TUN interface and change the routing table.
 
 | Platform | Requirements |
 | --- | --- |
 | macOS | built-in utun device. Full Tunnel takeover changes the active network service's DNS through `networksetup` and restores it on exit. |
 | Linux | `/dev/net/tun` available (`modprobe tun`) and iproute2 (`ip`). Full Tunnel takes DNS over through systemd-resolved (`resolvectl`) when it runs; otherwise it rewrites `/etc/resolv.conf` only when that file is a regular file. It refuses Full Tunnel if DNS cannot be backed up and managed. |
+| Windows x64 | Official `wintun.dll` beside `miaovps.exe`; UAC authorization for connections. See [Windows client](windows-client.md) for foreground and background usage. |
 
 The desktop app launches the tunnel through `pkexec` on Linux, which needs a
 polkit authentication agent in the session.

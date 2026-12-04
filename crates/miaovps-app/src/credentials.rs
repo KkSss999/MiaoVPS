@@ -1,7 +1,6 @@
 //! SSH 凭据文件存储
 //!
-//! 开发阶段：凭据明文存入 ~/.miaovps/credentials/<server_id>.json (0600)
-//! 与 profile.json 策略相同 —— sudo 下也可见，不依赖 Keychain。
+//! Unix 凭据文件使用 0600，Windows 使用当前用户的 DPAPI 加密。
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -23,7 +22,27 @@ impl ServerCredential {
         std::fs::create_dir_all(cred_dir)?;
         let path = cred_dir.join(format!("{server_id}.json"));
         let json = serde_json::to_string_pretty(self)?;
+        #[cfg(unix)]
         std::fs::write(&path, &json)?;
+        #[cfg(windows)]
+        {
+            let encrypted = crate::secure_storage::protect(json.as_bytes())?;
+            let temp = cred_dir.join(format!(".credential-{}.tmp", uuid::Uuid::new_v4()));
+            let result = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)?;
+                file.write_all(&encrypted)?;
+                file.sync_all()?;
+                std::fs::rename(&temp, &path)
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+            result?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -34,9 +53,20 @@ impl ServerCredential {
 
     pub fn load(cred_dir: &Path, server_id: &str) -> Result<Self, CredError> {
         let path = cred_dir.join(format!("{server_id}.json"));
-        let json = std::fs::read_to_string(&path)
-            .map_err(|_| CredError::NotFound(server_id.to_string()))?;
-        Ok(serde_json::from_str(&json)?)
+        let data = std::fs::read(&path).map_err(|_| CredError::NotFound(server_id.to_string()))?;
+        #[cfg(unix)]
+        let json = data;
+        #[cfg(windows)]
+        let json = match crate::secure_storage::unprotect(&data) {
+            Ok(json) => json,
+            Err(error) => {
+                // Migrate the earlier Windows plaintext format only after successful parsing.
+                let legacy: Self = serde_json::from_slice(&data).map_err(|_| error)?;
+                legacy.save(cred_dir, server_id)?;
+                return Ok(legacy);
+            }
+        };
+        Ok(serde_json::from_slice(&json)?)
     }
 
     pub fn path(cred_dir: &Path, server_id: &str) -> PathBuf {
@@ -68,6 +98,26 @@ mod tests {
             other => panic!("类型不对: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_migrates_plaintext_credentials_to_user_protected_data() {
+        let dir = tmp_dir("migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = ServerCredential::path(&dir, "srv-1");
+        std::fs::write(&path, br#"{"type":"password","password":"legacy-secret"}"#).unwrap();
+        assert!(
+            matches!(ServerCredential::load(&dir, "srv-1").unwrap(), ServerCredential::Password { password } if password == "legacy-secret")
+        );
+        let saved = std::fs::read(&path).unwrap();
+        assert!(!saved
+            .windows(b"legacy-secret".len())
+            .any(|part| part == b"legacy-secret"));
+        assert!(
+            matches!(ServerCredential::load(&dir, "srv-1").unwrap(), ServerCredential::Password { password } if password == "legacy-secret")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

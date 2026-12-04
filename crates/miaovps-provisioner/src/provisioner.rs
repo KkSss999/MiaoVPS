@@ -1043,6 +1043,7 @@ mv -f "$tmp" /etc/wireguard/wg0.conf"#,
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn port_transaction_rolls_back_or_commits() {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1066,6 +1067,7 @@ mod tests {
         assert!(parse_wss_token(&format!("token:{}", "Z".repeat(64))).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn wss_deployment_is_transactional() {
         assert!(std::process::Command::new("/bin/bash")

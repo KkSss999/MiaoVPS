@@ -10,6 +10,13 @@ use miaovps_ssh::{SshAuthMethod, SshConnectionConfig, SshError, SshSession};
 use std::path::{Path, PathBuf};
 
 fn ssh_home(cred_dir: &Path) -> Result<PathBuf, ServiceError> {
+    #[cfg(windows)]
+    {
+        let _ = cred_dir;
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .ok_or_else(|| ServiceError::other("无法确定 SSH 用户主目录"))
+    }
     #[cfg(unix)]
     {
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
@@ -35,6 +42,7 @@ fn ssh_home(cred_dir: &Path) -> Result<PathBuf, ServiceError> {
             }
         }
     }
+    #[cfg(unix)]
     Err(ServiceError::other("无法确定 SSH 凭据所有者的主目录"))
 }
 

@@ -1,9 +1,10 @@
-//! 路由与网关操作 —— macOS 与 Linux 的平台实现
+//! 路由与网关操作 —— macOS / Linux / Windows 的平台实现
 //!
 //! 上层只认 [`RouteSpec`] 和几个语义化函数，命令差异全部留在这里：
-//! macOS 用 BSD 的 `route(8)`，Linux 用 iproute2 的 `ip(8)`。
+//! macOS 用 BSD 的 `route(8)`，Linux 用 iproute2 的 `ip(8)`，
+//! Windows 用 `route.exe` + PowerShell 的网络 cmdlet。
 //!
-//! 两者都假设进程已经是 root —— CLI 在流程最前面就检查过权限。
+//! 三者都假设进程已经是 root / 管理员 —— CLI 在流程最前面就检查过权限。
 
 use anyhow::Result;
 
@@ -92,6 +93,10 @@ pub enum Ipv6Block {
     /// 已存在（上一轮异常退出或别的程序装的），调用方需自行核验类型
     AlreadyPresent,
     /// 本机没有 IPv6 栈 —— 没有可泄漏的面，无需拦截
+    ///
+    /// Windows 用防火墙规则拦截，IPv6 栈关掉时规则也能装上，
+    /// 所以这个分支只出现在 macOS / Linux 上。
+    #[cfg_attr(windows, allow(dead_code))]
     Unsupported,
 }
 
@@ -166,6 +171,60 @@ pub(crate) fn parse_default_interface(stdout: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 从 `route print -4` 的输出里取默认网关
+///
+/// 输出形如：
+/// ```text
+///           0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.100     25
+/// ```
+/// 直连路由的网关列是 `On-link`（本地化后会变成别的字），所以只接受
+/// 能解析成 IPv4 的那一行；多条时取 metric 最小的。
+///
+/// 只被 Windows 调用，但解析逻辑在这里统一测试 —— 它每 5s 跑一次，
+/// 不能像其它查询那样靠 PowerShell。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_route_print_gateway(stdout: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in stdout.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 || fields[0] != "0.0.0.0" || fields[1] != "0.0.0.0" {
+            continue;
+        }
+        let Ok(gateway) = fields[2].parse::<std::net::Ipv4Addr>() else {
+            continue; // On-link 或本地化后的直连标记
+        };
+        let Ok(metric) = fields[4].parse::<u32>() else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, gateway.to_string()));
+        }
+    }
+    best.map(|(_, gateway)| gateway)
+}
+
+/// 用 PowerShell 执行一条网络命令
+///
+/// 只在低频路径上使用（安装/查询/还原时各一次）；高频轮询走
+/// `route.exe`，不要用 PowerShell —— 它的启动开销会吃掉一个核。
+#[cfg(windows)]
+pub(crate) fn powershell(script: &str) -> Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new(miaovps_app::secure_storage::system_program(
+        "WindowsPowerShell\\v1.0\\powershell.exe",
+    )?)
+    .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+    .output()
+    .map_err(|e| anyhow::anyhow!("无法执行 PowerShell: {e}"))
+}
+
+/// 单引号字符串转义 —— PowerShell 里单引号内没有变量展开
+#[cfg(windows)]
+pub(crate) fn ps_quote(value: &str) -> String {
+    value.replace('\'', "''")
 }
 
 #[cfg(target_os = "macos")]
@@ -422,9 +481,201 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+mod imp {
+    use super::{Ipv6Block, RouteVia};
+    use anyhow::{Context, Result};
+    use std::process::Command;
+
+    /// 只属于本程序的防泄漏防火墙规则名
+    const IPV6_RULE: &str = "MiaoVPS IPv6 leak block";
+    const ROUTE_METRIC: u32 = 42421;
+
+    pub fn add_route(destination: &str, via: &RouteVia) -> Result<()> {
+        let connected_route = match via {
+            RouteVia::Interface(name) if destination != "0.0.0.0/1" && destination != "128.0.0.0/1" => format!(
+                "if (@($existing).Count -eq 1 -and $existing.InterfaceAlias -eq '{}' -and $existing.NextHop -eq '0.0.0.0') {{ exit 0 }}",
+                super::ps_quote(name)
+            ),
+            _ => String::new(),
+        };
+        let destination = super::ps_quote(destination);
+        // 接口用**别名**指定（"MiaoVPS"）：路由表里的接口名是本地化的
+        // （"以太网 2"），按名字比对在不同语言系统上都会失败。
+        // 网关路由让 Find-NetRoute 根据下一跳现找出口，不靠接口名。
+        let create = match via {
+            RouteVia::Gateway(gateway) => {
+                let gateway = super::ps_quote(gateway);
+                format!(
+                    "$idx = (Find-NetRoute -RemoteIPAddress '{gateway}' | \
+                     Select-Object -First 1).InterfaceIndex\n\
+                     New-NetRoute -DestinationPrefix '{destination}' -InterfaceIndex $idx \
+                     -NextHop '{gateway}' -PolicyStore ActiveStore -RouteMetric {ROUTE_METRIC} | Out-Null"
+                )
+            }
+            RouteVia::Interface(name) => format!(
+                "New-NetRoute -DestinationPrefix '{destination}' -InterfaceAlias '{}' \
+                 -NextHop '0.0.0.0' -PolicyStore ActiveStore -RouteMetric {ROUTE_METRIC} | Out-Null",
+                super::ps_quote(name)
+            ),
+        };
+
+        // 已存在的同前缀路由不能当作本程序创建，避免清理其他 VPN 的路由。
+        let script = format!(
+            "$ErrorActionPreference='Stop'\n\
+             $existing=Get-NetRoute -DestinationPrefix '{destination}' -PolicyStore ActiveStore -ErrorAction SilentlyContinue\n\
+             if ($existing) {{ {connected_route}; throw '路由前缀已存在' }}\n\
+             {create}"
+        );
+        let output = super::powershell(&script)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Windows 路由 {destination} 添加失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    pub fn delete_route(destination: &str) {
+        let script = format!(
+            "Get-NetRoute -DestinationPrefix '{}' -PolicyStore ActiveStore \
+             | Where-Object {{ $_.RouteMetric -eq {ROUTE_METRIC} }} \
+             -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false \
+             -ErrorAction SilentlyContinue",
+            super::ps_quote(destination)
+        );
+        let _ = super::powershell(&script);
+    }
+
+    pub fn default_gateway() -> Result<String> {
+        use std::os::windows::process::CommandExt;
+        // route.exe 比 PowerShell 快一个数量级，而网关看护每 5s 就要查一次
+        let output = Command::new(miaovps_app::secure_storage::system_program("route.exe")?)
+            .args(["print", "-4"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .output()
+            .context("无法执行 route print")?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        super::parse_route_print_gateway(&stdout)
+            .ok_or_else(|| anyhow::anyhow!("无法获取默认网关 — 当前可能没有可用网络连接"))
+    }
+
+    pub fn default_interface() -> Result<String> {
+        let script = "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore | Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object @{Expression={$_.RouteMetric + $_.InterfaceMetric}} | Select-Object -First 1).InterfaceIndex";
+        let output = super::powershell(script)?;
+        let value = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u32>()?;
+        anyhow::ensure!(
+            output.status.success() && value != 0,
+            "无法获取物理出口接口"
+        );
+        Ok(value.to_string())
+    }
+
+    /// 公网 IPv6 用出站防火墙规则拦截
+    ///
+    /// Windows 没有 reject 路由类型，防火墙的 block 规则同样让应用立即
+    /// 失败，而且不会像把流量送进 IPv4-only 隧道那样静默挂起。
+    pub fn add_ipv6_block(prefix: &str) -> Result<Ipv6Block> {
+        let script = format!(
+            "$ErrorActionPreference='Stop';\n\
+             if (Get-NetFirewallRule -DisplayName '{rule}' -ErrorAction SilentlyContinue) {{ exit 2 }}\n\
+             New-NetFirewallRule -DisplayName '{rule}' -Direction Outbound -Action Block \
+             -RemoteAddress '{prefix}' -Profile Any | Out-Null",
+            rule = super::ps_quote(IPV6_RULE),
+            prefix = super::ps_quote(prefix)
+        );
+        let output = super::powershell(&script)?;
+        match output.status.code() {
+            Some(0) => Ok(Ipv6Block::Added),
+            Some(2) => Ok(Ipv6Block::AlreadyPresent),
+            _ => anyhow::bail!(
+                "新增 IPv6 防泄漏规则失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    }
+
+    pub fn verify_ipv6_block(prefix: &str) -> Result<()> {
+        let script = format!(
+            "$ErrorActionPreference='Stop'\n\
+             $rule = @(Get-NetFirewallRule -DisplayName '{rule}' -PolicyStore ActiveStore -ErrorAction SilentlyContinue)\n\
+             if ($rule.Count -ne 1 -or $rule[0].Enabled -ne 'True' -or $rule[0].Direction -ne 'Outbound' -or $rule[0].Action -ne 'Block' -or $rule[0].Profile -ne 'Any') {{ exit 1 }}\n\
+             $filter = $rule[0] | Get-NetFirewallAddressFilter\n\
+             if ($filter.RemoteAddress -notcontains '{prefix}' -or $filter.LocalAddress -ne 'Any') {{ exit 1 }}\n\
+             if (@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {{ $_.Enabled -ne 'True' }}).Count -ne 0) {{ exit 1 }}\n\
+             if ((Get-Service MpsSvc).Status -ne 'Running') {{ exit 1 }}",
+            rule = super::ps_quote(IPV6_RULE),
+            prefix = super::ps_quote(prefix)
+        );
+        let output = super::powershell(&script)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        anyhow::bail!("IPv6 规则 {prefix} 未命中 Block（仍可能经本地网络直连）")
+    }
+
+    pub fn delete_ipv6_block(_prefix: &str) -> Result<()> {
+        let script = format!(
+            "Get-NetFirewallRule -DisplayName '{}' -ErrorAction SilentlyContinue | \
+             Remove-NetFirewallRule -Confirm:$false -ErrorAction SilentlyContinue",
+            super::ps_quote(IPV6_RULE)
+        );
+        super::powershell(&script)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_runs_without_a_console_and_captures_output() {
+        let output = powershell(
+            "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class ConsoleProbe { [DllImport(\"kernel32.dll\")] public static extern IntPtr GetConsoleWindow(); }'; [ConsoleProbe]::GetConsoleWindow() -eq [IntPtr]::Zero",
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "True");
+    }
+
+    #[test]
+    fn parses_windows_default_gateway() {
+        let out = "\
+===========================================================================\n\
+IPv4 Route Table\n\
+===========================================================================\n\
+Active Routes:\n\
+Network Destination        Netmask          Gateway       Interface  Metric\n\
+          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.100     25\n\
+        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331\n";
+        assert_eq!(
+            parse_route_print_gateway(out).as_deref(),
+            Some("192.168.1.1")
+        );
+    }
+
+    #[test]
+    fn windows_gateway_parsing_skips_localized_on_link() {
+        // 直连路由的网关列被本地化成「在链路上」，不能当成网关
+        let out = "          0.0.0.0          0.0.0.0         在链路上      192.168.1.100     25\n";
+        assert_eq!(parse_route_print_gateway(out), None);
+        assert_eq!(parse_route_print_gateway(""), None);
+    }
+
+    #[test]
+    fn windows_gateway_parsing_prefers_lowest_metric() {
+        let out = "          0.0.0.0          0.0.0.0      10.0.0.1    10.0.0.10     50\n\
+          0.0.0.0          0.0.0.0     192.168.1.1  192.168.1.100     25\n";
+        assert_eq!(
+            parse_route_print_gateway(out).as_deref(),
+            Some("192.168.1.1")
+        );
+    }
 
     #[test]
     fn parses_bsd_default_gateway() {

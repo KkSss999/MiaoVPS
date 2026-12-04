@@ -84,8 +84,8 @@ sudo "$(command -v miaovps)" connect --full
 
 ## 自动发布
 
-Pull Request 会在 macOS 和 Linux 上运行工作区测试。推送到 `main` 后，
-同样的测试通过才会构建 macOS Apple Silicon、macOS Intel 和 Linux x86_64
+Pull Request 会在 macOS、Linux 和 Windows 上运行工作区测试。推送到 `main` 后，
+同样的测试通过才会构建 macOS Apple Silicon、macOS Intel、Linux x86_64 和 Windows x64
 程序包，并按 `Cargo.toml` 中的工作区版本发布 GitHub Release。已有版本不会
 覆盖。公开 Release 只包含程序，不包含设备密钥或个人连接配置；macOS 程序
 尚未经过 Apple 公证。
@@ -98,10 +98,20 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --all-features
 ```
 
-MiaoVPS 当前处于 **pre-1.0** 阶段。Rust workspace 与 macOS、Linux 客户端隧道
-链路是当前实际验证路径；其他平台必须完成 TUN、路由、DNS、权限和恢复行为的
-端到端验证后，才能宣称正式支持。
-WSS 中继与加密数据已在 VPS 实测；各客户端的全局接管和换网恢复仍需分别验收。
+Windows x64 解压发行包后，让 `wintun.dll` 与 `miaovps.exe` 保持在同一目录，
+然后在 PowerShell 中导入设备配置并连接：
+
+```powershell
+.\miaovps.exe import 'C:\path\to\device.json'
+.\miaovps.exe validate
+.\miaovps.exe connect --full
+```
+
+确认 Windows 管理员授权后，前台连接会显示状态，按 Ctrl+C 断开；使用 `--bg`
+可在 Windows 后台运行。后台断开和恢复行为见 [Windows 客户端说明](docs/windows-client.md)。
+
+MiaoVPS 当前处于 **pre-1.0** 阶段。Windows、macOS 和 Linux 的 WSS 客户端连接
+已实际使用；全局接管和换网恢复仍需在各环境验收，尤其是与其他 VPN 或代理并用时。
 
 首次使用请选择非关键 VPS，并保留云厂商控制台访问能力。不要在 Issue、日志
 或提交中公开真实节点地址、密码、私钥、导出的 WireGuard 配置或本地数据目录。

@@ -1,7 +1,9 @@
 use miaovps_wireguard_config::generate_keypair;
 use miaovps_wss::security;
 use serde_json::json;
-use std::{os::unix::fs::PermissionsExt, process::Command};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 
 #[test]
 fn imports_device_and_rejects_tampered_fingerprint() {
@@ -57,20 +59,33 @@ fn imports_device_and_rejects_tampered_fingerprint() {
         String::from_utf8_lossy(&first.stderr)
     );
     let profile = std::fs::read(data.join("profile.json")).unwrap();
+    #[cfg(windows)]
+    let profile = miaovps_app::secure_storage::unprotect(&profile).unwrap();
     let private_key = data
         .join("imports")
         .join(&device_id)
         .join("devices")
         .join(&device_id)
         .join("key.pem");
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(private_key).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    #[cfg(windows)]
+    {
+        let encrypted = std::fs::read(private_key).unwrap();
+        assert!(!encrypted
+            .windows(b"PRIVATE KEY".len())
+            .any(|p| p == b"PRIVATE KEY"));
+    }
     assert!(run().status.success());
     bundle["server_fingerprint"] = json!("00".repeat(32));
     std::fs::write(&source, serde_json::to_vec(&bundle).unwrap()).unwrap();
     assert!(!run().status.success());
-    assert_eq!(std::fs::read(data.join("profile.json")).unwrap(), profile);
+    let after = std::fs::read(data.join("profile.json")).unwrap();
+    #[cfg(windows)]
+    let after = miaovps_app::secure_storage::unprotect(&after).unwrap();
+    assert_eq!(after, profile);
     std::fs::remove_dir_all(dir).unwrap();
 }

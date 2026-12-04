@@ -220,6 +220,8 @@ impl Endpoint {
 const NETWORK_CHANGE_ERRNOS: &[i32] = &[49, 50, 51, 64, 65];
 #[cfg(target_os = "linux")]
 const NETWORK_CHANGE_ERRNOS: &[i32] = &[99, 100, 101, 112, 113];
+#[cfg(windows)]
+const NETWORK_CHANGE_ERRNOS: &[i32] = &[10049, 10050, 10051, 10064, 10065];
 
 /// 判断错误是否源于本机网络环境变化（需要重绑定 socket）
 ///

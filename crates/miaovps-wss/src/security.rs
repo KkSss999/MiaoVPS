@@ -4,26 +4,32 @@ use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
+#[cfg(unix)]
+use rustls::pki_types::PrivateKeyDer;
 use rustls::{
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         WebPkiServerVerifier,
     },
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+#[cfg(unix)]
+use rustls::{
     server::{
         danger::{ClientCertVerified, ClientCertVerifier},
         WebPkiClientVerifier,
     },
-    ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme,
+    ServerConfig,
 };
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
     io::Write,
-    net::IpAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::Arc,
 };
+use std::{net::IpAddr, sync::Arc};
 use subtle::ConstantTimeEq;
 
 pub fn generate(ip: Option<IpAddr>, label: &str) -> Result<(String, String)> {
@@ -44,6 +50,7 @@ pub fn generate(ip: Option<IpAddr>, label: &str) -> Result<(String, String)> {
     Ok((cert.pem(), key.serialize_pem()))
 }
 
+#[cfg(unix)]
 fn open_file(path: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -56,6 +63,7 @@ fn open_file(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+#[cfg(unix)]
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -69,6 +77,7 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// 新建身份只写一次；重试校验已有证书，绝不自动换钥。
+#[cfg(unix)]
 pub fn ensure_identity(dir: &Path, ip: Option<IpAddr>, label: &str) -> Result<String> {
     let created = match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => true,
@@ -134,6 +143,7 @@ pub fn ensure_identity(dir: &Path, ip: Option<IpAddr>, label: &str) -> Result<St
     result
 }
 
+#[cfg(unix)]
 pub fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let certs = registered_certificates(path)?;
     if certs.is_empty() {
@@ -142,11 +152,13 @@ pub fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
+#[cfg(unix)]
 fn registered_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let mut file = std::io::BufReader::new(open_file(path)?);
     Ok(rustls_pemfile::certs(&mut file).collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
+#[cfg(unix)]
 fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     let file = open_file(path)?;
     if file.metadata()?.mode() & 0o077 != 0 {
@@ -224,10 +236,12 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct DeviceVerifier {
     clients: std::path::PathBuf,
 }
+#[cfg(unix)]
 impl ClientCertVerifier for DeviceVerifier {
     fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
         &[]
@@ -287,6 +301,7 @@ impl ClientCertVerifier for DeviceVerifier {
     }
 }
 
+#[cfg(unix)]
 pub fn server_config(cert: &Path, key: &Path, clients: &Path) -> Result<Arc<ServerConfig>> {
     registered_certificates(clients)?;
     let verifier = Arc::new(DeviceVerifier {
@@ -301,6 +316,7 @@ pub fn server_config(cert: &Path, key: &Path, clients: &Path) -> Result<Arc<Serv
     Ok(Arc::new(config))
 }
 
+#[cfg(unix)]
 pub fn client_config(
     server: &Path,
     pin: [u8; 32],
@@ -322,7 +338,69 @@ pub fn client_config(
     ))
 }
 
+/// Builds client TLS from credentials held by the caller's secure storage.
+pub fn client_config_from_pem(
+    server: &[u8],
+    pin: [u8; 32],
+    cert: &[u8],
+    key: &[u8],
+) -> Result<Arc<ClientConfig>> {
+    let server_certs = rustls_pemfile::certs(&mut std::io::Cursor::new(server))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if server_certs.len() != 1 || !bool::from(fingerprint(&server_certs[0]).ct_eq(&pin)) {
+        bail!("本地服务端证书与已保存指纹不符");
+    }
+    let client_certs = rustls_pemfile::certs(&mut std::io::Cursor::new(cert))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if client_certs.len() != 1 {
+        bail!("身份证书必须只有一张");
+    }
+    let key =
+        rustls_pemfile::private_key(&mut std::io::Cursor::new(key))?.context("未找到 TLS 私钥")?;
+    let mut roots = RootCertStore::empty();
+    roots.add(server_certs[0].clone())?;
+    let inner = WebPkiServerVerifier::builder(roots.into()).build()?;
+    Ok(Arc::new(
+        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinVerifier { inner, pin }))
+            .with_client_auth_cert(client_certs, key)?,
+    ))
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn client_credentials_require_the_server_pin_and_matching_key() {
+        let (server, _) = generate(Some("127.0.0.1".parse().unwrap()), "server").unwrap();
+        let (client, key) = generate(None, "client").unwrap();
+        let (_, other_key) = generate(None, "other").unwrap();
+        let pin = fingerprint_pem(server.as_bytes()).unwrap();
+        assert!(
+            client_config_from_pem(server.as_bytes(), pin, client.as_bytes(), key.as_bytes())
+                .is_ok()
+        );
+        assert!(client_config_from_pem(
+            server.as_bytes(),
+            [0; 32],
+            client.as_bytes(),
+            key.as_bytes()
+        )
+        .is_err());
+        assert!(client_config_from_pem(
+            server.as_bytes(),
+            pin,
+            client.as_bytes(),
+            other_key.as_bytes()
+        )
+        .is_err());
+    }
+}
+
 /// 仅验证 TLS、设备身份和中继鉴权，不改变 WireGuard peer endpoint。
+#[cfg(unix)]
 pub async fn probe(
     ip: IpAddr,
     port: u16,
@@ -330,6 +408,17 @@ pub async fn probe(
     pin: [u8; 32],
     client: &Path,
     key: &Path,
+    token: &str,
+) -> Result<()> {
+    let tls = client_config(server, pin, client, key)?;
+    probe_with_tls(ip, port, tls, token).await
+}
+
+/// Verify the relay using caller-owned credentials without changing the peer endpoint.
+pub async fn probe_with_tls(
+    ip: IpAddr,
+    port: u16,
+    tls: Arc<ClientConfig>,
     token: &str,
 ) -> Result<()> {
     use tokio_tungstenite::{
@@ -344,7 +433,6 @@ pub async fn probe(
     {
         bail!("中继地址或令牌无效");
     }
-    let tls = client_config(server, pin, client, key)?;
     let mut request = format!("wss://{ip}:{port}/ws-tunnel").into_client_request()?;
     request
         .headers_mut()
@@ -358,7 +446,7 @@ pub async fn probe(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[test]

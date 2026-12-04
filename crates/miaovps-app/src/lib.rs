@@ -5,6 +5,8 @@
 //! 可直接作为 Tauri IPC 命令的参数和返回类型。
 
 pub mod credentials;
+#[cfg(windows)]
+pub mod secure_storage;
 pub mod service;
 pub mod session;
 pub mod tunnel;

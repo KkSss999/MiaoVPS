@@ -6,6 +6,8 @@
 //!   privileges'` 弹出原生授权框。相比自建 launchd helper 的好处是零安装、
 //!   无需签名；代价是每次连接授权一次。
 //! - **Linux**：`pkexec`（polkit）弹桌面授权框，需要会话里有 polkit agent。
+//! - **Windows**：`Start-Process -Verb RunAs`（UAC）。没有 shell 也没有信号，
+//!   环境变量由子进程环境继承，用户取消 UAC 用退出码 1223 识别。
 //!
 //! 两个平台都由 root daemon 自己收尾，正常断开只写一个受限的停止请求，
 //! 不需要再授权一次。
@@ -97,21 +99,16 @@ impl TunnelCtl {
 
         TunnelState::clear_stop_request(&self.data_dir);
 
-        let connect_shell = self.build_shell_command("connect", mode.as_flag());
         // 崩溃残留的清理和重连合并在同一次授权里，
         // 否则一次点击会连续弹两次密码框。
-        let shell = if current.status == TunnelStatus::Stale {
+        let steps: &[(&str, Option<&str>)] = if current.status == TunnelStatus::Stale {
             warn!("检测到上次隧道异常退出，同一次授权内先清理再重连");
-            format!(
-                "{} && {}",
-                self.build_shell_command("disconnect", None),
-                connect_shell
-            )
+            &[("disconnect", None), ("connect", mode.as_flag())]
         } else {
-            connect_shell
+            &[("connect", mode.as_flag())]
         };
         info!(?mode, "请求授权启动隧道");
-        self.run_privileged(&shell)?;
+        self.run_privileged(steps)?;
 
         // 隧道进程刚 fork，要等到真正进入可管理运行态才返回。
         // Connecting 只说明 daemon 已领取任务，不能让前端提前 toast 成功。
@@ -140,8 +137,7 @@ impl TunnelCtl {
             TunnelStatus::External => return Err(TunnelCtlError::ExternalTunnel),
             TunnelStatus::Stale => {
                 // daemon 已死，无人能自行收尾，只能授权清理残留路由。
-                let shell = self.build_shell_command("disconnect", None);
-                self.run_privileged(&shell)?;
+                self.run_privileged(&[("disconnect", None)])?;
                 TunnelState::clear(&self.data_dir);
                 return Ok(());
             }
@@ -167,33 +163,54 @@ impl TunnelCtl {
         ))
     }
 
+    /// 拼出 CLI 的 argv —— 平台无关的那部分
+    fn build_args(&self, subcommand: &str, flag: Option<&str>) -> Vec<String> {
+        let mut args = vec![subcommand.to_string()];
+        if let Some(f) = flag {
+            args.push(f.to_string());
+        }
+        if subcommand == "connect" {
+            args.push("--daemon".into());
+        }
+        args
+    }
+
     /// 拼出要在 root 下执行的 shell 命令
     ///
     /// `MIAOVPS_DATA_DIR` 必须显式传 —— root 的 HOME 是 /var/root，
     /// 不传会让隧道进程去读一个空的数据目录（见 CLAUDE.md）。
+    #[cfg(unix)]
     fn build_shell_command(&self, subcommand: &str, flag: Option<&str>) -> String {
         let mut cmd = format!(
-            "MIAOVPS_DATA_DIR={} {} {}",
+            "MIAOVPS_DATA_DIR={} {}",
             shell_quote(&self.data_dir.to_string_lossy()),
             shell_quote(&self.binary.to_string_lossy()),
-            subcommand
         );
-        if let Some(f) = flag {
+        // subcommand / flag 只来自下方的常量与模式枚举，不含用户输入
+        for arg in self.build_args(subcommand, flag) {
             cmd.push(' ');
-            cmd.push_str(f);
-        }
-        if subcommand == "connect" {
-            cmd.push_str(" --daemon");
+            cmd.push_str(&arg);
         }
         cmd
     }
 
+    /// 多个子命令合并成一次授权——中间任一步失败就停下
+    #[cfg(unix)]
+    fn join_shell(&self, steps: &[(&str, Option<&str>)]) -> String {
+        steps
+            .iter()
+            .map(|(command, flag)| self.build_shell_command(command, *flag))
+            .collect::<Vec<_>>()
+            .join(" && ")
+    }
+
     /// 以管理员身份执行 shell 命令
     #[cfg(target_os = "macos")]
-    fn run_privileged(&self, shell_cmd: &str) -> Result<String, TunnelCtlError> {
+    fn run_privileged(&self, steps: &[(&str, Option<&str>)]) -> Result<String, TunnelCtlError> {
+        let shell_cmd = self.join_shell(steps);
         let script = format!(
             "do shell script {} with administrator privileges",
-            applescript_quote(shell_cmd)
+            applescript_quote(&shell_cmd)
         );
         let output = Command::new("osascript")
             .arg("-e")
@@ -219,9 +236,10 @@ impl TunnelCtl {
     /// `pkexec` 会清空环境，所以 `MIAOVPS_DATA_DIR` 必须留在命令串里
     /// （`build_shell_command` 已经这么做了）。
     #[cfg(target_os = "linux")]
-    fn run_privileged(&self, shell_cmd: &str) -> Result<String, TunnelCtlError> {
+    fn run_privileged(&self, steps: &[(&str, Option<&str>)]) -> Result<String, TunnelCtlError> {
+        let shell_cmd = self.join_shell(steps);
         let output = Command::new("pkexec")
-            .args(["/bin/sh", "-c", shell_cmd])
+            .args(["/bin/sh", "-c", shell_cmd.as_str()])
             .output()
             .map_err(|e| {
                 TunnelCtlError::LaunchFailed(format!(
@@ -247,6 +265,83 @@ impl TunnelCtl {
             )),
         }
     }
+
+    /// 以管理员身份执行命令（UAC）
+    ///
+    /// Windows 没有 shell 也没有信号：`MIAOVPS_DATA_DIR` 由子进程环境继承，
+    /// 用户取消 UAC 用退出码 1223 (`ERROR_CANCELLED`) 识别 —— 不匹配文案，
+    /// 系统语言变了也不会误判。
+    #[cfg(windows)]
+    fn run_privileged(&self, steps: &[(&str, Option<&str>)]) -> Result<String, TunnelCtlError> {
+        use std::os::windows::process::CommandExt;
+        let script = self.windows_script(steps);
+        let program =
+            crate::secure_storage::system_program("WindowsPowerShell\\v1.0\\powershell.exe")
+                .map_err(|e| TunnelCtlError::LaunchFailed(format!("无法定位 PowerShell: {e}")))?;
+        let output = Command::new(program)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| TunnelCtlError::LaunchFailed(format!("无法执行 powershell: {e}")))?;
+
+        match output.status.code() {
+            Some(0) => Ok(String::new()),
+            Some(1223) => Err(TunnelCtlError::AuthCancelled),
+            _ => Err(TunnelCtlError::LaunchFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            )),
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_script(&self, steps: &[(&str, Option<&str>)]) -> String {
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+        let mut script = format!(
+            "$ErrorActionPreference='Stop'; $env:MIAOVPS_DATA_DIR={};\n",
+            quote(&self.data_dir.to_string_lossy())
+        );
+        for (subcommand, flag) in steps {
+            let mut command_args = vec![
+                "--data-dir".to_string(),
+                self.data_dir.to_string_lossy().to_string(),
+            ];
+            command_args.extend(self.build_args(subcommand, *flag));
+            let args = command_args
+                .iter()
+                .map(|arg| quote(&windows_quote_argument(arg)))
+                .collect::<Vec<_>>()
+                .join(",");
+            script.push_str(&format!(
+                "try {{ $p = Start-Process -Verb RunAs -WindowStyle Hidden -Wait -PassThru -FilePath {} \
+                 -ArgumentList @({args}) }} catch {{ if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }}; throw }}; \
+                 if ($p.ExitCode -ne 0) {{ exit $p.ExitCode }};\n",
+                quote(&self.binary.to_string_lossy())
+            ));
+        }
+        script
+    }
+}
+
+#[cfg(windows)]
+pub fn windows_quote_argument(value: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in value.chars() {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        if c == '"' {
+            out.push_str(&"\\".repeat(slashes * 2 + 1));
+        } else {
+            out.push_str(&"\\".repeat(slashes));
+        }
+        slashes = 0;
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
 }
 
 /// connect command 只能在真实运行态返回成功。
@@ -259,6 +354,12 @@ fn launched_state_is_ready(status: TunnelStatus) -> bool {
 
 /// 查找已安装的 miaovps 可执行文件
 fn locate_binary() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "miaovps.exe"
+    } else {
+        "miaovps"
+    };
+
     // 1. 显式覆盖（开发时指向 target/debug/miaovps）
     if let Some(p) = std::env::var_os("MIAOVPS_BIN") {
         let path = PathBuf::from(p);
@@ -270,29 +371,32 @@ fn locate_binary() -> Option<PathBuf> {
     // target/debug 下的同级文件。绝不能先找 cargo install 的旧版本。
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("miaovps");
+            let sibling = dir.join(exe_name);
             if sibling.is_file() {
                 return Some(sibling);
             }
         }
     }
     // 3. cargo install 的默认位置（仅开发兜底）
-    if let Some(home) = std::env::var_os("HOME") {
-        let path = Path::new(&home).join(".cargo/bin/miaovps");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home {
+        let path = Path::new(&home).join(".cargo/bin").join(exe_name);
         if path.is_file() {
             return Some(path);
         }
     }
     // 4. PATH 查找
-    let out = Command::new("which").arg("miaovps").output().ok()?;
+    let finder = if cfg!(windows) { "where" } else { "which" };
+    let out = Command::new(finder).arg("miaovps").output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).lines().next()?.trim());
     path.is_file().then_some(path)
 }
 
 /// shell 单引号转义 —— 单引号内除了 `'` 本身没有任何元字符生效
+#[cfg(unix)]
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -310,6 +414,31 @@ pub fn applescript_quote(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_recovery_runs_both_steps_and_quotes_paths() {
+        let ctl = TunnelCtl::with_binary(
+            PathBuf::from("C:\\Users\\a'b"),
+            PathBuf::from("C:\\Dove App\\miaovps.exe"),
+        );
+        let script = ctl.windows_script(&[("disconnect", None), ("connect", Some("--full"))]);
+        assert!(script.contains("'\"C:\\Users\\a''b\"'"));
+        assert_eq!(script.matches("Start-Process").count(), 2);
+        assert!(script.find("'\"disconnect\"'").unwrap() < script.find("'\"connect\"'").unwrap());
+        assert!(script.contains("if ($p.ExitCode -ne 0)"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_arguments_escape_quotes_and_trailing_backslashes() {
+        assert_eq!(
+            windows_quote_argument("C:\\Folder name\\"),
+            "\"C:\\Folder name\\\\\""
+        );
+        assert_eq!(windows_quote_argument("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[cfg(unix)]
     fn ctl(dir: &str) -> TunnelCtl {
         TunnelCtl::with_binary(
             PathBuf::from(dir),
@@ -317,6 +446,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn desktop_preflights_wireguard_profile() {
         let dir = std::env::temp_dir().join(format!("miaovps-ctl-protocol-{}", std::process::id()));
@@ -332,6 +462,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn connect_command_carries_data_dir_and_daemon() {
         let cmd = ctl("/Users/test/.miaovps").build_shell_command("connect", Some("--full"));
@@ -341,6 +472,7 @@ mod tests {
         assert!(cmd.ends_with("--daemon"), "connect 必须带 --daemon: {cmd}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn split_mode_omits_full_flag() {
         let cmd = ctl("/tmp/d").build_shell_command("connect", TunnelMode::Split.as_flag());
@@ -348,6 +480,7 @@ mod tests {
         assert!(cmd.contains("--daemon"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn disconnect_command_has_no_daemon_flag() {
         let cmd = ctl("/tmp/d").build_shell_command("disconnect", None);
@@ -355,6 +488,7 @@ mod tests {
         assert!(cmd.contains("disconnect"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stale_reconnect_can_share_one_authorization_shell() {
         let c = ctl("/tmp/d");
@@ -370,6 +504,7 @@ mod tests {
     }
 
     /// 路径里带空格是 macOS 常态（"Application Support"）
+    #[cfg(unix)]
     #[test]
     fn quotes_paths_with_spaces() {
         let cmd = ctl("/Users/a b/.miaovps").build_shell_command("connect", None);
@@ -377,6 +512,7 @@ mod tests {
     }
 
     /// 单引号是唯一能突破 shell 单引号包裹的字符
+    #[cfg(unix)]
     #[test]
     fn shell_quote_neutralizes_single_quote() {
         assert_eq!(shell_quote("a'b"), r"'a'\''b'");
@@ -432,7 +568,9 @@ mod tests {
 
         let watcher_dir = dir.clone();
         let watcher = std::thread::spawn(move || {
-            for _ in 0..100 {
+            // Windows 上每次状态查询都会启一个 tasklist 子进程，并发跑
+            // workspace 测试时可能超过 1 秒；停止请求本身仍应在正常窗口内被看到。
+            for _ in 0..1000 {
                 if TunnelState::stop_requested(&watcher_dir) {
                     TunnelState::clear(&watcher_dir);
                     TunnelState::clear_stop_request(&watcher_dir);
