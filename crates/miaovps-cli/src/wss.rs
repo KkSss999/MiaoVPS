@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -20,7 +20,7 @@ fn private_dir(path: &Path) -> Result<()> {
     check_private_dir(path)
 }
 
-fn check_private_dir(path: &Path) -> Result<()> {
+pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     ensure!(
         meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == identity_owner()?,
@@ -40,7 +40,7 @@ fn identity_owner() -> Result<u32> {
     Ok(unsafe { libc::geteuid() })
 }
 
-fn read_private(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_private(path: &Path) -> Result<Vec<u8>> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -92,6 +92,9 @@ pub async fn infer_device(server_prefix: &str) -> Result<String> {
 }
 
 pub async fn infer_target(profile: &super::ConnectionProfile) -> Result<(String, String)> {
+    if let Some(target) = super::transfer::find(profile)? {
+        return Ok(target);
+    }
     let svc = super::open_service().await?;
     target_for_profile(&svc, profile).await
 }
@@ -99,9 +102,13 @@ pub async fn infer_target(profile: &super::ConnectionProfile) -> Result<(String,
 /// 只验证 WSS，不发送 WireGuard 数据以免改变正在使用的 peer 端点。
 pub async fn probe_profile(profile: &super::ConnectionProfile) -> Result<()> {
     let (server, device) = infer_target(profile).await?;
-    let root = super::data_dir().join("wss");
-    check_private_dir(&root).context("请先部署该节点的 WSS 配置")?;
-    let node = root.join(server);
+    let node = if let Some(path) = super::transfer::node(&server, &device, profile)? {
+        path
+    } else {
+        let root = super::data_dir().join("wss");
+        check_private_dir(&root).context("请先部署该节点的 WSS 配置")?;
+        root.join(server)
+    };
     check_private_dir(&node)?;
     check_private_dir(&node.join("devices"))?;
     let identity = node.join("devices").join(device);
@@ -176,6 +183,9 @@ pub async fn start_tunnel(
     device_prefix: &str,
     profile: &super::ConnectionProfile,
 ) -> Result<(TunnelBridge, std::net::UdpSocket, tokio::net::UdpSocket)> {
+    if let Some(path) = super::transfer::node(server_prefix, device_prefix, profile)? {
+        return start_with_node(path, device_prefix, profile).await;
+    }
     let svc = super::open_service().await?;
     let server_id = super::resolve_server_id(&svc, server_prefix).await?;
     let host = svc.db.get_server(&server_id).await?.context("节点不存在")?;
@@ -200,14 +210,27 @@ pub async fn start_tunnel(
         device.public_key == profile.client_public_key,
         "WSS 设备与 WireGuard 连接配置不匹配"
     );
-    let ip: Ipv4Addr = host.host.parse().context("WSS 仅支持 VPS IPv4 地址")?;
     uuid::Uuid::parse_str(&server_id)?;
     let root = super::data_dir().join("wss");
     check_private_dir(&root).context("请先部署该节点的 WSS 配置")?;
     let path = root.join(&server_id);
     check_private_dir(&path)?;
     check_private_dir(&path.join("devices"))?;
-    let device_path = path.join("devices").join(&device.id);
+    start_with_node(path, &device.id, profile).await
+}
+
+async fn start_with_node(
+    path: PathBuf,
+    device_id: &str,
+    profile: &super::ConnectionProfile,
+) -> Result<(TunnelBridge, std::net::UdpSocket, tokio::net::UdpSocket)> {
+    let ip: Ipv4Addr = profile
+        .server_ip()?
+        .parse()
+        .context("WSS 仅支持 VPS IPv4 地址")?;
+    check_private_dir(&path)?;
+    check_private_dir(&path.join("devices"))?;
+    let device_path = path.join("devices").join(device_id);
     check_private_dir(&device_path).context("请先登记该设备的 WSS 证书")?;
     let pin = saved_pin(&path)?.context("请先部署该节点的 WSS 配置")?;
     let token = token(&path, false)?;
@@ -240,7 +263,7 @@ pub async fn start_tunnel(
     Ok((TunnelBridge { start, task }, native, validation))
 }
 
-fn write_new(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -261,7 +284,7 @@ fn node_dir(id: &str) -> Result<PathBuf> {
     Ok(node)
 }
 
-fn token(node: &Path, create: bool) -> Result<String> {
+pub(crate) fn token(node: &Path, create: bool) -> Result<String> {
     let path = node.join("token");
     let value = match read_private(&path) {
         Ok(data) => String::from_utf8(data)?,
@@ -291,7 +314,7 @@ fn token(node: &Path, create: bool) -> Result<String> {
     Ok(value)
 }
 
-fn saved_pin(node: &Path) -> Result<Option<String>> {
+pub(crate) fn saved_pin(node: &Path) -> Result<Option<String>> {
     let server = node.join("server");
     if !server.exists() {
         return Ok(None);

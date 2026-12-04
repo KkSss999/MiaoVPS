@@ -58,6 +58,26 @@ sudo miaovps disconnect
 完整参数与安全边界请阅读 [CLI 指南](docs/CLI.md) 和
 [部署指南](docs/deployment.md)。
 
+## 其他设备连接
+
+在管理设备上为每台机器登记独立 peer 和 WSS 证书，并导出连接配置：
+
+```bash
+miaovps add-device <server-id> "Mac mini" mac
+miaovps wss deploy <server-id> <device-id>
+miaovps export-config <device-id>
+```
+
+JSON 文件写入 `~/Downloads`。安全传送到另一台 macOS 或 Linux 设备，安装对应的 MiaoVPS CLI 后执行：
+
+```bash
+miaovps import ~/Downloads/<导出的文件>.json
+miaovps validate
+sudo miaovps connect --full
+```
+
+文件包含该设备的 WireGuard 和 TLS 私钥及中继令牌，不包含 SSH 凭据。请保护并及时删除传输副本。每台设备应使用独立 peer。
+
 ## 自动发布
 
 Pull Request 会在 macOS 和 Linux 上运行工作区测试。推送到 `main` 后，

@@ -73,6 +73,31 @@ and saves its profile; later connections can use the saved profile.
 explicit binary path; see [WSS deployment](docs/wss-prototype.md). The exported
 WireGuard configuration alone does not enable WSS in ordinary WireGuard apps.
 
+### Connect another device
+
+On the management machine, register a separate peer and its WSS certificate,
+then export its connection package:
+
+```bash
+miaovps add-device <server-id> "Mac mini" mac
+miaovps wss deploy <server-id> <device-id>
+miaovps export-config <device-id>
+```
+
+The command writes a JSON file to `~/Downloads`. Transfer it securely to the
+other macOS or Linux device, install the matching MiaoVPS CLI there, and run:
+
+```bash
+miaovps import ~/Downloads/<exported-file>.json
+miaovps validate
+sudo miaovps connect --full
+```
+
+The JSON contains the device's WireGuard and TLS private keys and a relay token;
+it does not contain SSH credentials. Protect the file and remove transferred
+copies when no longer needed. Reusing a device identity on multiple machines
+causes WireGuard endpoint roaming; register a separate peer for each machine.
+
 Run `miaovps <command> --help` and read the [CLI guide](docs/CLI.md) before
 using MiaoVPS on important infrastructure.
 

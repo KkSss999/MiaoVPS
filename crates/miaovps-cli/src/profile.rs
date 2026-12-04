@@ -129,7 +129,7 @@ impl ConnectionProfile {
     }
 
     /// 校验字段可用性 — 早失败，避免带着坏配置去创建 TUN
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         decode_key(&self.client_private_key, "客户端私钥")?;
         decode_key(&self.server_public_key, "服务器公钥")?;
         self.server_endpoint

@@ -66,6 +66,17 @@ check its authenticated handshake without changing routes.
 Connections use WSS by default. For an enrolled device, use `miaovps connect <server-id> --device <device-id> --full`.
 See [WSS relay deployment](wss-prototype.md) for enrollment and current limitations.
 
+For a separate macOS or Linux client, register its WireGuard peer with
+`add-device`, enroll its certificate with `wss deploy`, then run
+`miaovps export-config <device-id>` on the management machine. The JSON package
+is written to `~/Downloads` with mode `0600`. Transfer it securely, then run
+`miaovps import <json-path>`, `miaovps validate`, and
+`sudo miaovps connect --full` on the client. The package contains WireGuard and
+TLS private keys and a relay token, but no SSH credentials. Import changes the
+selected profile and refuses to run while a tunnel is active. An identical
+package can be imported again; a different package for the same device is not
+overwritten automatically.
+
 ## Continuous diagnostics
 
 ```bash
@@ -133,7 +144,8 @@ Full tunnel recovery can temporarily route traffic directly; it is not a kill sw
 | `deploy` | Deploy WireGuard or verify a port change |
 | `add-device` / `list-devices` | Register or list WireGuard devices |
 | `status` | Read remote WireGuard status |
-| `export-config <device-id>` | Export a registered device configuration |
+| `export-config <device-id>` | Export a registered WSS device package to Downloads |
+| `import <json-path>` | Import and select a device connection package |
 | `generate-keypair` | Generate a WireGuard keypair |
 | `validate` | Verify WSS TLS and authorization without changing routes or the WG peer endpoint |
 | `profile show` / `profile init` | Inspect or create a local profile |

@@ -8,6 +8,7 @@ mod logging;
 mod net;
 mod profile;
 mod recovery;
+mod transfer;
 mod wss;
 
 use anyhow::{Context, Result};
@@ -94,6 +95,7 @@ async fn main() -> Result<()> {
         "list-devices" => cmd_list_devices(&args).await?,
         "status" => cmd_status(&args).await?,
         "export-config" => cmd_export_config(&args).await?,
+        "import" => transfer::import(&args).await?,
         "generate-keypair" => cmd_generate_keypair(),
         "validate" => cmd_validate(&args).await?,
         "wss" => wss::command(&args).await?,
@@ -129,7 +131,8 @@ fn print_help() {
     println!("  add-device <server-id> <name> [type]   添加设备");
     println!("  list-devices <server-id>              列出设备");
     println!("  status <server-id>                    查看服务状态");
-    println!("  export-config <device-id>             导出 WireGuard 配置");
+    println!("  export-config <device-id>             导出设备连接配置到 Downloads");
+    println!("  import <json-path>                    导入设备连接配置");
     println!("  generate-keypair                       生成 WireGuard 密钥对");
     println!();
     println!("连接管理:");
@@ -560,6 +563,18 @@ async fn prepare_selected_profile(server_prefix: &str, device_prefix: Option<&st
         [] => anyhow::bail!("设备不存在: {device_prefix}"),
         _ => anyhow::bail!("设备 ID 前缀不唯一: {device_prefix}"),
     };
+    let profile = device_profile(&svc, &server_id, &device).await?;
+    let path = profile.save(&data_dir())?;
+    println!("✓ 已选择节点 {} / 设备 {}", server_prefix, &device.id[..8]);
+    println!("  连接 profile: {}", path.display());
+    Ok(())
+}
+
+async fn device_profile(
+    svc: &AppService,
+    server_id: &str,
+    device: &Device,
+) -> Result<ConnectionProfile> {
     let config = svc.export_config(device.id.clone()).await?;
     let parsed = wg::parse_config(&config)
         .map_err(|error| anyhow::anyhow!("设备 WireGuard 配置解析失败: {error}"))?;
@@ -581,10 +596,10 @@ async fn prepare_selected_profile(server_prefix: &str, device_prefix: Option<&st
         .to_string();
     let node = svc
         .db
-        .get_wg_node(&server_id)
+        .get_wg_node(server_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("节点尚未部署 WireGuard"))?;
-    let profile = ConnectionProfile {
+    Ok(ConnectionProfile {
         client_public_key: derive_public_key(&decode_key(&private_key, "客户端私钥")?),
         client_private_key: private_key,
         server_public_key: peer.public_key.context("设备配置缺少服务器公钥")?,
@@ -594,11 +609,7 @@ async fn prepare_selected_profile(server_prefix: &str, device_prefix: Option<&st
         netmask: "255.255.255.0".into(),
         mtu: interface.mtu.or(node.mtu).unwrap_or(1380),
         dns: interface.dns,
-    };
-    let path = profile.save(&data_dir())?;
-    println!("✓ 已选择节点 {} / 设备 {}", server_prefix, &device.id[..8]);
-    println!("  连接 profile: {}", path.display());
-    Ok(())
+    })
 }
 
 /// 以原始桌面用户身份准备显式节点 profile。
@@ -690,8 +701,8 @@ async fn cmd_add_device(args: &[String]) -> Result<()> {
 
     let svc = open_service().await?;
     let server_id = resolve_server_id(&svc, prefix).await?;
-    let (device, config) = svc
-        .add_device(server_id, name.clone(), dtype.clone())
+    let (device, _config) = svc
+        .add_device(server_id.clone(), name.clone(), dtype.clone())
         .await?;
 
     println!("✓ 设备已创建并注册为服务端 peer");
@@ -700,9 +711,12 @@ async fn cmd_add_device(args: &[String]) -> Result<()> {
     println!("  类型:   {:?}", dtype);
     println!("  公钥:   {}", device.public_key);
     println!("  地址:   {}", device.vpn_address);
-    println!("\nWireGuard 配置:\n");
-    println!("{}", config);
-    println!("私钥已安全保存在本机，可随时用以下命令重新导出:");
+    println!("\n先登记 WSS 设备证书，再导出连接配置:");
+    println!(
+        "  miaovps wss deploy {} {}",
+        &server_id[..8],
+        &device.id[..8]
+    );
     println!("  miaovps export-config {}", &device.id[..8]);
     Ok(())
 }
@@ -774,9 +788,8 @@ async fn cmd_status(args: &[String]) -> Result<()> {
 }
 
 async fn cmd_export_config(args: &[String]) -> Result<()> {
-    let Some(prefix) = args.get(2) else {
-        eprintln!("用法: miaovps export-config <device-id>");
-        std::process::exit(1);
+    let [prefix] = &args[2..] else {
+        anyhow::bail!("用法: miaovps export-config <device-id>");
     };
 
     let svc = open_service().await?;
@@ -797,8 +810,7 @@ async fn cmd_export_config(args: &[String]) -> Result<()> {
         anyhow::bail!("设备不存在: {prefix}");
     };
 
-    let config = svc.export_config(device.id).await?;
-    println!("{}", config);
+    transfer::export(&svc, &device).await?;
     Ok(())
 }
 
