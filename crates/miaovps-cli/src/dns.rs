@@ -352,10 +352,7 @@ mod platform {
     use super::{DnsBackup, Path, Result};
     use crate::net::{powershell, ps_quote};
 
-    /// 默认路由所在网卡的接口索引 —— Windows 的 DNS 配置按接口寻址
-    fn active_interface() -> Result<String> {
-        crate::net::default_interface()
-    }
+    const ACTIVE_INTERFACE: &str = "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -PolicyStore ActiveStore | Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object @{Expression={$_.RouteMetric + $_.InterfaceMetric}} | Select-Object -First 1).InterfaceIndex";
 
     /// `-ServerAddresses @('a','b')` 的参数部分
     fn server_list(servers: &[String]) -> Result<String> {
@@ -370,8 +367,7 @@ mod platform {
     }
 
     pub fn capture(data_dir: &Path, _tun_name: &str) -> Result<DnsBackup> {
-        let service = active_interface()?;
-        let script = format!("$ErrorActionPreference='Stop'; $a=Get-NetAdapter -InterfaceIndex {service}; $g=$a.InterfaceGuid.ToString(); $k=Get-Item -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\'+$g); $v=$k.GetValue('NameServer'); Write-Output $g; if ($v) {{ Write-Output 'static'; Write-Output $v }} else {{ Write-Output 'dhcp' }}");
+        let script = format!("$ErrorActionPreference='Stop'; $idx={ACTIVE_INTERFACE}; $a=Get-NetAdapter -InterfaceIndex $idx; Write-Output $idx; $g=$a.InterfaceGuid.ToString(); $k=Get-Item -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\'+$g); $v=$k.GetValue('NameServer'); Write-Output $g; if ($v) {{ Write-Output 'static'; Write-Output $v }} else {{ Write-Output 'dhcp' }}");
         let output = powershell(&script)?;
         if !output.status.success() {
             anyhow::bail!(
@@ -381,6 +377,12 @@ mod platform {
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let mut lines = text.lines().map(str::trim);
+        let service = lines
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("缺少网卡索引"))?
+            .parse::<u32>()?;
+        anyhow::ensure!(service != 0, "无效网卡索引");
+        let service = service.to_string();
         let guid = lines
             .next()
             .ok_or_else(|| anyhow::anyhow!("缺少网卡标识"))?;
@@ -445,10 +447,7 @@ mod platform {
         anyhow::ensure!(tun_name == "MiaoVPS", "VPN 网卡名称无效");
         let backup = DnsBackup::load(data_dir).ok_or_else(|| anyhow::anyhow!("DNS 备份不存在"))?;
         let interface: u32 = backup.service.parse()?;
-        anyhow::ensure!(
-            active_interface()?.parse::<u32>()? == interface,
-            "网络接口已变化，请重试"
-        );
+
         let (_, guid) = backup
             .raw
             .as_deref()
@@ -456,7 +455,7 @@ mod platform {
             .ok_or_else(|| anyhow::anyhow!("DNS 备份缺少网卡标识"))?;
         let guid = uuid::Uuid::parse_str(guid)?;
         let script = format!(
-            "$ErrorActionPreference='Stop'; if ([guid](Get-NetAdapter -InterfaceIndex {interface}).InterfaceGuid -ne [guid]'{guid}') {{ throw '网卡标识已变化' }}; Set-NetIPInterface -InterfaceAlias 'MiaoVPS' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 1; Set-DnsClientServerAddress -InterfaceAlias 'MiaoVPS' -ServerAddresses @({servers}); Set-DnsClientServerAddress -InterfaceIndex {interface} -ServerAddresses @({servers})",
+            "$ErrorActionPreference='Stop'; if ({ACTIVE_INTERFACE} -ne {interface}) {{ throw '网络接口已变化' }}; if ([guid](Get-NetAdapter -InterfaceIndex {interface}).InterfaceGuid -ne [guid]'{guid}') {{ throw '网卡标识已变化' }}; Set-NetIPInterface -InterfaceAlias 'MiaoVPS' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 1; Set-DnsClientServerAddress -InterfaceAlias 'MiaoVPS' -ServerAddresses @({servers}); Set-DnsClientServerAddress -InterfaceIndex {interface} -ServerAddresses @({servers})",
             servers = server_list(servers)?
         );
         let output = powershell(&script)?;

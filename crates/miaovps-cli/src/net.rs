@@ -42,6 +42,7 @@ impl RouteSpec {
         imp::add_route(&self.destination, &self.via)
     }
 
+    #[cfg(not(windows))]
     fn delete(&self) {
         delete_route(&self.destination);
     }
@@ -51,6 +52,10 @@ impl RouteSpec {
 ///
 /// 半套路由比没有路由更危险 — 用户可能只剩部分流量可达，
 /// 且不知道该删哪几条才能恢复。
+#[cfg(windows)]
+pub use imp::apply_routes;
+
+#[cfg(not(windows))]
 pub fn apply_routes(plan: &[RouteSpec]) -> Result<()> {
     let mut applied: Vec<&RouteSpec> = Vec::with_capacity(plan.len());
 
@@ -73,6 +78,15 @@ pub fn apply_routes(plan: &[RouteSpec]) -> Result<()> {
 /// 删除一条路由，逐条静默 —— 清理路径上任何一条失败都不该中断其余清理
 pub fn delete_route(destination: &str) {
     imp::delete_route(destination)
+}
+
+pub fn delete_routes(targets: &[&str]) {
+    #[cfg(windows)]
+    imp::delete_routes(targets);
+    #[cfg(not(windows))]
+    for destination in targets {
+        delete_route(destination);
+    }
 }
 
 /// 当前默认网关 IP
@@ -492,9 +506,77 @@ mod imp {
     const ROUTE_METRIC: u32 = 42421;
 
     pub fn add_route(destination: &str, via: &RouteVia) -> Result<()> {
+        apply_routes(&[super::RouteSpec {
+            destination: destination.to_owned(),
+            via: via.clone(),
+        }])
+    }
+
+    pub fn apply_routes(plan: &[super::RouteSpec]) -> Result<()> {
+        let output = super::powershell(&plan_script(plan))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "Windows 路由添加失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
+    fn plan_script(plan: &[super::RouteSpec]) -> String {
+        let mut script = String::from("$ErrorActionPreference='Stop'\n$added=@()\ntry {\n");
+        for spec in plan {
+            script.push_str(&route_script(&spec.destination, &spec.via));
+        }
+        script.push_str(
+            r#"
+} catch {
+    $failure = $_
+    [array]::Reverse($added)
+    foreach ($route in $added) {
+        $route | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    throw $failure
+}"#,
+        );
+        script
+    }
+
+    #[test]
+    fn batch_skips_connected_subnet_and_rolls_back_only_created_routes() {
+        let plan = ["10.0.0.0/24", "0.0.0.0/1", "128.0.0.0/1"]
+            .map(|prefix| super::RouteSpec::interface(prefix.into(), "MiaoVPS"));
+        let mocks = r#"
+function Get-NetRoute {
+    param($DestinationPrefix, $PolicyStore, $ErrorAction)
+    if ($DestinationPrefix -eq '10.0.0.0/24') {
+        [pscustomobject]@{ InterfaceAlias='MiaoVPS'; NextHop='0.0.0.0' }
+    }
+}
+function New-NetRoute {
+    param($DestinationPrefix, $InterfaceAlias, $NextHop, $PolicyStore, $RouteMetric)
+    if ($DestinationPrefix -eq '128.0.0.0/1') { throw 'test failure' }
+    $DestinationPrefix
+}
+function Remove-NetRoute { process { Write-Output $_ } }
+try {
+"#;
+        let script = format!(
+            "{mocks}{}\n}} catch {{ $_.Exception.Message }}",
+            plan_script(&plan)
+        );
+        let output = super::powershell(&script).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["0.0.0.0/1", "test failure"]
+        );
+    }
+
+    fn route_script(destination: &str, via: &RouteVia) -> String {
         let connected_route = match via {
             RouteVia::Interface(name) if destination != "0.0.0.0/1" && destination != "128.0.0.0/1" => format!(
-                "if (@($existing).Count -eq 1 -and $existing.InterfaceAlias -eq '{}' -and $existing.NextHop -eq '0.0.0.0') {{ exit 0 }}",
+                "if (@($existing).Count -eq 1 -and $existing.InterfaceAlias -eq '{}' -and $existing.NextHop -eq '0.0.0.0') {{ return }}",
                 super::ps_quote(name)
             ),
             _ => String::new(),
@@ -509,41 +591,41 @@ mod imp {
                 format!(
                     "$idx = (Find-NetRoute -RemoteIPAddress '{gateway}' | \
                      Select-Object -First 1).InterfaceIndex\n\
-                     New-NetRoute -DestinationPrefix '{destination}' -InterfaceIndex $idx \
-                     -NextHop '{gateway}' -PolicyStore ActiveStore -RouteMetric {ROUTE_METRIC} | Out-Null"
+                     [array]$added += New-NetRoute -DestinationPrefix '{destination}' -InterfaceIndex $idx \
+                     -NextHop '{gateway}' -PolicyStore ActiveStore -RouteMetric {ROUTE_METRIC}"
                 )
             }
             RouteVia::Interface(name) => format!(
-                "New-NetRoute -DestinationPrefix '{destination}' -InterfaceAlias '{}' \
-                 -NextHop '0.0.0.0' -PolicyStore ActiveStore -RouteMetric {ROUTE_METRIC} | Out-Null",
+                "[array]$added += New-NetRoute -DestinationPrefix '{destination}' -InterfaceAlias '{}' \
+                 -NextHop '0.0.0.0' -PolicyStore ActiveStore -RouteMetric {ROUTE_METRIC}",
                 super::ps_quote(name)
             ),
         };
 
         // 已存在的同前缀路由不能当作本程序创建，避免清理其他 VPN 的路由。
-        let script = format!(
-            "$ErrorActionPreference='Stop'\n\
-             $existing=Get-NetRoute -DestinationPrefix '{destination}' -PolicyStore ActiveStore -ErrorAction SilentlyContinue\n\
-             if ($existing) {{ {connected_route}; throw '路由前缀已存在' }}\n\
-             {create}"
-        );
-        let output = super::powershell(&script)?;
-        if output.status.success() {
-            return Ok(());
-        }
-        anyhow::bail!(
-            "Windows 路由 {destination} 添加失败: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        format!(
+            r#"
+. {{
+    $existing = Get-NetRoute -DestinationPrefix '{destination}' -PolicyStore ActiveStore -ErrorAction SilentlyContinue
+    if ($existing) {{ {connected_route}; throw '路由前缀已存在' }}
+    {create}
+}}
+"#
+        )
     }
 
     pub fn delete_route(destination: &str) {
+        delete_routes(&[destination]);
+    }
+
+    pub fn delete_routes(targets: &[&str]) {
+        let prefixes = targets
+            .iter()
+            .map(|target| format!("'{}'", super::ps_quote(target)))
+            .collect::<Vec<_>>()
+            .join(",");
         let script = format!(
-            "Get-NetRoute -DestinationPrefix '{}' -PolicyStore ActiveStore \
-             | Where-Object {{ $_.RouteMetric -eq {ROUTE_METRIC} }} \
-             -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false \
-             -ErrorAction SilentlyContinue",
-            super::ps_quote(destination)
+            "Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore | Where-Object {{ $_.RouteMetric -eq {ROUTE_METRIC} -and $_.DestinationPrefix -in @({prefixes}) }} | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue"
         );
         let _ = super::powershell(&script);
     }

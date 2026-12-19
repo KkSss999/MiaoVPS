@@ -2321,9 +2321,7 @@ fn remove_tunnel_routes(vps_ip: &str, vpn_net: &str) {
         targets.push(format!("{vps_ip}/32"));
     }
 
-    for t in &targets {
-        delete_route(t);
-    }
+    net::delete_routes(&targets.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 /// Full Tunnel 的全局路由 + DNS 接管，可临时撤下再装回
@@ -2401,9 +2399,7 @@ impl FullTunnelOverlay {
                 Err(e) => eprintln!("    ⚠ DNS 还原失败: {e}"),
             }
         }
-        for dest in Self::GLOBAL_ROUTES {
-            delete_route(dest);
-        }
+        net::delete_routes(&Self::GLOBAL_ROUTES);
         // IPv4 全局路由已经撤下后，才允许公网 IPv6 恢复系统原状。
         self.disable_ipv6_leak_protection();
         self.engaged = false;
@@ -2440,9 +2436,7 @@ impl FullTunnelOverlay {
                     eprintln!("    ⚠ DNS 还原失败: {restore_error}");
                 }
             }
-            for dest in Self::GLOBAL_ROUTES {
-                delete_route(dest);
-            }
+            net::delete_routes(&Self::GLOBAL_ROUTES);
             self.disable_ipv6_leak_protection();
             return Err(e.context("DNS 接管失败，保持直连"));
         }
@@ -2457,9 +2451,7 @@ impl FullTunnelOverlay {
             self.disengage();
         } else {
             // 已回落 —— DNS 早已还原，只清理可能残留的路由
-            for dest in Self::GLOBAL_ROUTES {
-                delete_route(dest);
-            }
+            net::delete_routes(&Self::GLOBAL_ROUTES);
             self.disable_ipv6_leak_protection();
         }
     }
