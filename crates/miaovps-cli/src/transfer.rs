@@ -205,13 +205,22 @@ mod windows_export_tests {
     }
 }
 
+#[cfg(test)]
+mod device_import;
+
 pub async fn import(args: &[String]) -> Result<()> {
     let [source] = &args[2..] else {
         bail!("用法: miaovps import <json-path>");
     };
     ensure!(!crate::is_root(), "请以普通用户导入配置");
+    import_file(source.as_ref(), &crate::data_dir())?;
+    println!("✓ 已导入设备配置。先运行 miaovps validate，再运行 sudo miaovps connect --full");
+    Ok(())
+}
+
+fn import_file(source: &std::path::Path, data_dir: &std::path::Path) -> Result<()> {
     ensure!(
-        !TunnelState::load(&crate::data_dir()).occupies_tunnel(),
+        !TunnelState::load(data_dir).occupies_tunnel(),
         "请先断开运行中的 MiaoVPS 隧道"
     );
     let mut options = std::fs::OpenOptions::new();
@@ -242,7 +251,7 @@ pub async fn import(args: &[String]) -> Result<()> {
     ensure!(bytes.len() <= 65536, "设备配置文件过大");
     let bundle: Bundle = serde_json::from_slice(&bytes).context("设备配置格式错误")?;
     bundle.validate()?;
-    let root = crate::data_dir().join("imports");
+    let root = data_dir.join("imports");
     wss::private_dir(&root)?;
     let target = root.join(&bundle.device_id);
     if target.try_exists()? {
@@ -292,8 +301,7 @@ pub async fn import(args: &[String]) -> Result<()> {
         }
         result?;
     }
-    bundle.profile.save(&crate::data_dir())?;
-    println!("✓ 已导入设备配置。先运行 miaovps validate，再运行 sudo miaovps connect --full");
+    bundle.profile.save(data_dir)?;
     Ok(())
 }
 

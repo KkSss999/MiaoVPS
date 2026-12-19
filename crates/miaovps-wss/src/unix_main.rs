@@ -36,6 +36,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
 const MAX_PACKET: usize = 2048;
 const MAX_SESSIONS: usize = 32;
+// 客户端每 15 秒发 Ping，连续四个周期无上行消息则回收半开连接。
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -86,12 +88,14 @@ async fn upgrade(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(permit) = state.slots.clone().try_acquire_owned() else {
+        tracing::warn!(limit = MAX_SESSIONS, "WSS 中继会话已满");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     ws.max_message_size(MAX_PACKET)
         .max_frame_size(MAX_PACKET)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
+            tracing::info!("WSS 中继会话已建立");
             if let Err(error) = relay_session(socket, state.wg_port).await {
                 tracing::debug!(%error, "中继连接结束");
             }
@@ -102,14 +106,22 @@ async fn relay_session(mut ws: WebSocket, wg_port: u16) -> Result<()> {
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     udp.connect((Ipv4Addr::LOCALHOST, wg_port)).await?;
     let mut buf = [0u8; MAX_PACKET + 1];
+    let mut idle = std::pin::pin!(tokio::time::sleep(CLIENT_IDLE_TIMEOUT));
     loop {
         tokio::select! {
-            msg = ws.recv() => match msg {
-                Some(Ok(ServerMessage::Binary(data))) if !data.is_empty() && data.len() <= MAX_PACKET => { udp.send(&data).await?; }
-                Some(Ok(ServerMessage::Ping(_) | ServerMessage::Pong(_))) => {},
-                Some(Ok(ServerMessage::Close(_))) | None => return Ok(()),
-                Some(Err(e)) => return Err(e.into()),
-                _ => bail!("无效 WebSocket 消息"),
+            _ = &mut idle => {
+                tracing::warn!("WSS 客户端接收超时，回收会话");
+                return Ok(());
+            }
+            msg = ws.recv() => {
+                idle.as_mut().reset(tokio::time::Instant::now() + CLIENT_IDLE_TIMEOUT);
+                match msg {
+                    Some(Ok(ServerMessage::Binary(data))) if !data.is_empty() && data.len() <= MAX_PACKET => { udp.send(&data).await?; }
+                    Some(Ok(ServerMessage::Ping(_) | ServerMessage::Pong(_))) => {},
+                    Some(Ok(ServerMessage::Close(_))) | None => return Ok(()),
+                    Some(Err(e)) => return Err(e.into()),
+                    _ => bail!("无效 WebSocket 消息"),
+                }
             },
             received = udp.recv(&mut buf) => {
                 let n = received?;
@@ -158,7 +170,10 @@ pub async fn run() -> Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
-                .with_filter(tracing_subscriber::EnvFilter::from_default_env())
+                .with_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
                 .with_filter(safe_logs),
         )
         .init();
@@ -336,6 +351,37 @@ mod tests {
                 .await?
                 .0,
         )
+    }
+
+    #[tokio::test]
+    async fn ping_extends_session_but_silent_client_expires() {
+        let (dir, tls, client_tls) = fixture();
+        let wg = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (addr, server) = start_server(
+            server_router(TOKEN, wg.local_addr().unwrap().port()).unwrap(),
+            tls,
+        )
+        .await;
+        let mut ws = connect(addr, TOKEN, client_tls).await.unwrap();
+        for _ in 0..2 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(40)).await;
+            tokio::time::resume();
+            ws.send(Message::Ping(vec![])).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Pong(_)))));
+        }
+        tokio::time::pause();
+        tokio::time::advance(CLIENT_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let end = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap();
+        assert!(matches!(
+            end,
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -200,7 +200,9 @@ pub async fn bridge(
                 }
                 tracing::warn!("WSS 中继断开，准备重连");
             }
-            _ => tracing::warn!("WSS 连接失败，准备重试"),
+            // Display 只显示 HTTP 状态，Debug 可能包含响应头和正文。
+            Ok(Err(error)) => tracing::warn!(%error, "WSS 连接失败，准备重试"),
+            Err(_) => tracing::warn!("WSS 连接超时，准备重试"),
         }
         let wait = tokio::time::sleep(retry);
         tokio::pin!(wait);
